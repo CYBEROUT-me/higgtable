@@ -7,7 +7,8 @@
 // (the entry is written by Settings → Claude → Connect, see claude-config.js).
 //
 // It answers from the records cache HiggTable keeps on disk
-// (<userData>/records-cache/*.json), so it works with HiggTable closed and
+// (<userData>/records-cache/*.json, and reference-cache/*.json for Scripts,
+// Models and AI Models), so it works with HiggTable closed and
 // makes no network requests at all. The Airtable token never reaches it: of
 // settings.json it reads only `selectedDesigner`.
 //
@@ -18,6 +19,7 @@ const fs = require('fs');
 const path = require('path');
 const readline = require('readline');
 const { TOOL_DEFINITIONS, runTool } = require('./renderer/mcp-tools.js');
+const { REFERENCE_KINDS } = require('./renderer/reference-data.js');
 
 const SERVER_NAME = 'higgtable';
 const SERVER_VERSION = (() => {
@@ -84,6 +86,31 @@ function loadSources(userDataPath) {
   return sources.sort((a, b) => String(a.tableName).localeCompare(String(b.tableName)));
 }
 
+// Scripts, Models and AI Models: { kind: { tableName, syncedAt, records } } for
+// the kinds HiggTable has downloaded (reference-cache/<kind>.json).
+function loadReferences(userDataPath) {
+  const out = {};
+  REFERENCE_KINDS.forEach(kind => {
+    const file = path.join(userDataPath, 'reference-cache', `${kind}.json`);
+    let entry = parsedFiles.get(file);
+    try {
+      const { mtimeMs } = fs.statSync(file);
+      if (!entry || entry.mtimeMs !== mtimeMs) {
+        const payload = JSON.parse(fs.readFileSync(file, 'utf8'));
+        if (!payload || !Array.isArray(payload.records) || !(payload.syncedAt > 0)) {
+          throw new Error('not a HiggTable reference cache');
+        }
+        entry = { mtimeMs, source: { tableName: payload.tableName || kind, syncedAt: payload.syncedAt, records: payload.records } };
+        parsedFiles.set(file, entry);
+      }
+    } catch (err) {
+      if (err.code !== 'ENOENT') log(`reference cache read failed: ${kind}: ${err.message}`);
+    }
+    if (entry) out[kind] = entry.source;
+  });
+  return out;
+}
+
 function readDefaultDesigner(userDataPath) {
   try {
     const settings = JSON.parse(fs.readFileSync(path.join(userDataPath, 'settings.json'), 'utf8'));
@@ -140,6 +167,7 @@ function main() {
 
   const getCtx = () => ({
     sources: loadSources(userDataPath),
+    references: loadReferences(userDataPath),
     defaultDesigner: readDefaultDesigner(userDataPath),
     now: new Date(),
   });
@@ -161,4 +189,4 @@ function main() {
 
 if (require.main === module) main();
 
-module.exports = { loadSources, readDefaultDesigner, handleMessage };
+module.exports = { loadSources, loadReferences, readDefaultDesigner, handleMessage };

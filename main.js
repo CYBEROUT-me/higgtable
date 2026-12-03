@@ -6,6 +6,7 @@ const { fetchBases, fetchTables, fetchRecords, uploadAttachment, updateRecord, u
 const { resolveBinary, probeVideo, renderPlan, compressVideo } = require('./resizer');
 const resizePlan = require('./renderer/resize-plan');
 const { recordIdsFormula } = require('./renderer/records-sync');
+const referenceData = require('./renderer/reference-data');
 const { DriveIndex } = require('./drive-rclone');
 const os = require('os');
 const claudeConfig = require('./claude-config');
@@ -425,6 +426,86 @@ ipcMain.handle('records-cache-touch', async (_e, key, syncedAt, tableName) => {
   await fs.promises.rename(`${file}.tmp`, file);
 });
 
+// ── Reference tables (Scripts, Models, AI Models) ──────────────────────
+// Rarely changing tables tasks point at by id (M60, A34, S2019). Each is
+// downloaded whole into userData/reference-cache/<kind>.json when it is older
+// than a day (or on demand: Settings, ⌘K), for the model-app warnings and for
+// Claude (mcp-server.js reads the same files, with the app closed too).
+const referenceCacheDir = path.join(app.getPath('userData'), 'reference-cache');
+const referenceFile = kind => path.join(referenceCacheDir, `${String(kind).replace(/[^A-Za-z0-9_-]/g, '')}.json`);
+
+async function readReferencePayload(kind) {
+  try { return JSON.parse(await fs.promises.readFile(referenceFile(kind), 'utf8')); }
+  catch { return null; }
+}
+
+// { kind: payload | null } for the kinds asked for (the renderer needs only
+// the models; Scripts are for Claude).
+ipcMain.handle('reference-cache-read', async (_e, kinds) => {
+  const out = {};
+  for (const kind of (kinds || []).filter(k => referenceData.REFERENCE_KINDS.includes(k))) {
+    out[kind] = await readReferencePayload(kind);
+  }
+  return out;
+});
+
+let referenceRefresh = null; // one download at a time; callers share it
+
+async function refreshReferenceTables(baseId, force) {
+  const key = getApiKey();
+  if (!key) throw new Error('NO_API_KEY');
+  const stale = [];
+  for (const def of referenceData.REFERENCE_TABLES) {
+    const old = force ? null : await readReferencePayload(def.kind);
+    if (force || !old || referenceData.referenceIsStale(old.syncedAt)) stale.push(def);
+  }
+  const result = {};
+  if (!stale.length) return result;
+  const found = referenceData.findReferenceTables(await fetchTables(key, baseId, log));
+  await fs.promises.mkdir(referenceCacheDir, { recursive: true });
+  // One table after another: they are small, and the creatives tables may be
+  // syncing at the same time (airtable.js caps requests app-wide anyway).
+  for (const def of stale) {
+    const table = found[def.kind];
+    if (!table) {
+      log(`reference-refresh: table "${def.tableName}" not found in the base`);
+      result[def.kind] = { error: `table "${def.tableName}" not found` };
+      continue;
+    }
+    const t0 = Date.now();
+    try {
+      const records = await fetchRecords(key, baseId, table.id, log);
+      const payload = {
+        kind: def.kind, tableName: table.name.trim(), tableId: table.id, syncedAt: Date.now(),
+        records: records.map(r => ({ id: r.id, createdTime: r.createdTime, fields: referenceData.cleanReferenceFields(r.fields) })),
+      };
+      const file = referenceFile(def.kind);
+      await fs.promises.writeFile(`${file}.tmp`, JSON.stringify(payload));
+      await fs.promises.rename(`${file}.tmp`, file);
+      log(`reference-refresh: ${def.label} ${records.length} records in ${Date.now() - t0}ms`);
+      result[def.kind] = { refreshed: true, count: records.length, syncedAt: payload.syncedAt };
+    } catch (err) {
+      log(`reference-refresh: ${def.label} FAILED after ${Date.now() - t0}ms — ${err.message}`);
+      result[def.kind] = { error: err.message };
+    }
+  }
+  return result;
+}
+
+// Downloads the tables that are older than a day (all of them with `force`).
+// Returns { kind: { refreshed, count, syncedAt } | { error } } for those tried.
+ipcMain.handle('reference-refresh', async (_e, baseId, force = false) => {
+  if (!/^app[A-Za-z0-9]{14}$/.test(String(baseId || ''))) throw new Error('Bad base id');
+  // An automatic check joins a download already running; a manual one (force)
+  // waits for it and then downloads everything again.
+  if (referenceRefresh && !force) return referenceRefresh;
+  const prev = referenceRefresh;
+  const job = Promise.resolve(prev && prev.catch(() => {})).then(() => refreshReferenceTables(baseId, !!force));
+  referenceRefresh = job;
+  job.finally(() => { if (referenceRefresh === job) referenceRefresh = null; }).catch(() => {});
+  return job;
+});
+
 // ── Claude (read-only MCP server) ──────────────────────────────────────
 // Settings → Claude → Connect adds HiggTable to Claude Desktop's config, so
 // Claude can read tasks through mcp-server.js instead of the Airtable connector
@@ -644,7 +725,9 @@ ipcMain.handle('find-all-files', (_e, dir, filenames) => {
 
 // ── Video resizer ──────────────────────────────────────────────────────
 // Makes the 1x1 / 4x5 / 16x9 (and custom) versions of a task's 9x16 master
-// with the bundled ffmpeg, one task at a time. No Airtable writes: Autofill
+// with the bundled ffmpeg, one ffmpeg per task, a few tasks at once
+// (resizePlan.resizeConcurrency). Compress runs one task at a time: it gained
+// nothing from running side by side. No Airtable writes: Autofill
 // stays the way to fill the fields from the files this produces.
 
 function resizeBinary(name) {
@@ -683,7 +766,16 @@ ipcMain.handle('resize-inspect', async (_e, tasks, keys) => {
   return out;
 });
 
-let activeResize = null; // { cancelled, job } while a Resize or Compress batch runs
+// { cancelled, jobs } while a Resize or Compress batch runs; jobs holds every
+// running ffmpeg job (renderPlan / compressVideo), so Cancel and quit reach all.
+let activeResize = null;
+
+// Runs a job of renderPlan / compressVideo as part of `run`, so a Cancel or a
+// quit while it runs reaches it.
+async function runJob(run, job) {
+  run.jobs.add(job);
+  try { return await job.finished; } finally { run.jobs.delete(job); }
+}
 
 // A task's delivered videos next to its 9x16 master (the master included).
 function listTaskVideos(task) {
@@ -714,22 +806,20 @@ async function compressOverLimit(run, task, files, send, ffmpeg, ffprobe) {
     const label = videoLabel(task, file);
     send({ id: task.id, state: 'compressing', label, fraction: i / over.length });
     let lastSent = 0;
-    run.job = compressVideo(ffmpeg, ffprobe, file, fraction => {
+    const job = compressVideo(ffmpeg, ffprobe, file, fraction => {
       const now = Date.now();
       if (now - lastSent < 250) return;
       lastSent = now;
       send({ id: task.id, state: 'compressing', label, fraction: (i + fraction) / over.length });
     });
     try {
-      const r = await run.job.finished;
+      const r = await runJob(run, job);
       log(`compress: ${path.basename(file)} ${resizePlan.formatMB(r.before)} → ${resizePlan.formatMB(r.after)}`
         + ` at ${(r.bitrate / 1e6).toFixed(2)} Mbps${r.attempts > 1 ? ` (${r.attempts} attempts)` : ''}`);
       compressed.push({ label, before: r.before, after: r.after });
     } catch (err) {
       if (!err.cancelled) err.message = `${label}: ${err.message}`;
       throw err;
-    } finally {
-      run.job = null;
     }
   }
   return compressed;
@@ -772,77 +862,79 @@ ipcMain.handle('resize-render', async (event, { tasks, keys, previews, sides, fi
     log(`resize: ${existing.length} existing video(s) → ${skipExisting ? 'skip' : 'overwrite'}`);
   }
 
-  log(`resize: batch of ${tasks.length} task(s), sizes ${targets.map(t => t.key).join(', ')}${previews ? ' + previews' : ''}, ffmpeg=${ffmpeg}`);
-  const run = { cancelled: false, job: null };
+  const atOnce = resizePlan.resizeConcurrency(loadSettingsFile().resizeConcurrency, os.cpus().length, os.totalmem());
+  log(`resize: batch of ${tasks.length} task(s), ${atOnce} at once, sizes ${targets.map(t => t.key).join(', ')}${previews ? ' + previews' : ''}, ffmpeg=${ffmpeg}`);
+  const run = { cancelled: false, jobs: new Set() };
   activeResize = run;
   const results = [];
   const finish = (id, state, extra = {}) => {
     send({ id, state, ...extra });
     results.push({ id, state, ...extra });
   };
-  try {
-    for (const task of tasks) {
-      if (run.cancelled) { finish(task.id, 'cancelled'); continue; }
-      const t0 = Date.now();
-      send({ id: task.id, state: 'rendering', fraction: 0 });
-      try {
-        const info = await probeVideo(ffprobe, task.source);
-        const bad = notNineBySixteen(info);
-        if (bad) throw new Error(bad);
-        if (run.cancelled) throw Object.assign(new Error('Cancelled'), { cancelled: true });
-        const dir = path.dirname(task.source);
-        // Checked here, right before the run, not when the dialog opened.
-        const sourcePreview = !!previews && !fs.existsSync(path.join(dir, resizePlan.sourcePreviewName(task.base)));
-        const kept = skipExisting ? existingResizeVideos(task, targets) : [];
-        const todo = targets.filter(t => !kept.includes(t));
-        let videos = [];
-        if (todo.length) {
-          const plan = resizePlan.buildResizePlan({
-            source: task.source, dir, base: task.base, info, targets: todo, previews: !!previews, sourcePreview,
-            platform: process.platform, sep: path.sep, sides, fitLimit,
-          });
-          log(`resize: ${task.base} ${info.codec} ${info.width}x${info.height} ${info.duration.toFixed(2)}s → ${todo.map(t => t.key).join(', ')}`
-            + `${kept.length ? ` (kept ${kept.map(t => t.key).join(', ')})` : ''}, encoders ${plan.encoders.join(', ')}`);
-          log(`resize: ffmpeg ${plan.args.map(quoteArg).join(' ')}`);
-          let lastSent = 0;
-          run.job = renderPlan(ffmpeg, plan, info.duration, fraction => {
-            const now = Date.now();
-            if (now - lastSent < 250) return;
-            lastSent = now;
-            send({ id: task.id, state: 'rendering', fraction });
-          });
-          await run.job.finished;
-          run.job = null;
-          videos = plan.videos;
-          log(`resize: ${task.base} rendered in ${((Date.now() - t0) / 1000).toFixed(1)}s (${plan.outputs.length} file(s))`);
-        } else {
-          log(`resize: ${task.base} every chosen size exists, kept them`);
-        }
-        // The resizes are encoded under the limit already; this catches an
-        // encoder overshoot, and the master itself (compressed only now, after
-        // the resizes were made from it at full quality). Off when the user
-        // unticked "Fit under 32 MB".
-        const compressed = fitLimit
-          ? await compressOverLimit(run, task, [...videos, task.source], send, ffmpeg, ffprobe) : [];
-        const seconds = (Date.now() - t0) / 1000;
-        log(`resize: ${task.base} done in ${seconds.toFixed(1)}s`);
-        finish(task.id, 'done', { seconds, fraction: 1, compressed, kept: kept.map(t => t.key) });
-      } catch (err) {
-        if (err.cancelled) {
-          log(`resize: ${task.base} cancelled`);
-          finish(task.id, 'cancelled');
-        } else {
-          const tail = (err.stderr || '').trim().split('\n').slice(-8).join(' | ');
-          log(`resize: ${task.base} FAILED after ${((Date.now() - t0) / 1000).toFixed(1)}s — ${err.message}${tail ? ` — stderr: ${tail}` : ''}`);
-          finish(task.id, 'failed', { error: err.message });
-        }
-      } finally {
-        run.job = null;
+  // One task: render the sizes, then fit them (and the master) under 32 MB.
+  // Never throws: each outcome becomes the task's result.
+  const resizeTask = async task => {
+    if (run.cancelled) { finish(task.id, 'cancelled'); return; }
+    const t0 = Date.now();
+    send({ id: task.id, state: 'rendering', fraction: 0 });
+    try {
+      const info = await probeVideo(ffprobe, task.source);
+      const bad = notNineBySixteen(info);
+      if (bad) throw new Error(bad);
+      if (run.cancelled) throw Object.assign(new Error('Cancelled'), { cancelled: true });
+      const dir = path.dirname(task.source);
+      // Checked here, right before the run, not when the dialog opened.
+      const sourcePreview = !!previews && !fs.existsSync(path.join(dir, resizePlan.sourcePreviewName(task.base)));
+      const kept = skipExisting ? existingResizeVideos(task, targets) : [];
+      const todo = targets.filter(t => !kept.includes(t));
+      let videos = [];
+      if (todo.length) {
+        const plan = resizePlan.buildResizePlan({
+          source: task.source, dir, base: task.base, info, targets: todo, previews: !!previews, sourcePreview,
+          platform: process.platform, sep: path.sep, sides, fitLimit,
+        });
+        log(`resize: ${task.base} ${info.codec} ${info.width}x${info.height} ${info.duration.toFixed(2)}s → ${todo.map(t => t.key).join(', ')}`
+          + `${kept.length ? ` (kept ${kept.map(t => t.key).join(', ')})` : ''}, encoders ${plan.encoders.join(', ')}`);
+        log(`resize: ffmpeg ${plan.args.map(quoteArg).join(' ')}`);
+        let lastSent = 0;
+        await runJob(run, renderPlan(ffmpeg, plan, info.duration, fraction => {
+          const now = Date.now();
+          if (now - lastSent < 250) return;
+          lastSent = now;
+          send({ id: task.id, state: 'rendering', fraction });
+        }));
+        videos = plan.videos;
+        log(`resize: ${task.base} rendered in ${((Date.now() - t0) / 1000).toFixed(1)}s (${plan.outputs.length} file(s))`);
+      } else {
+        log(`resize: ${task.base} every chosen size exists, kept them`);
+      }
+      // The resizes are encoded under the limit already; this catches an
+      // encoder overshoot, and the master itself (compressed only now, after
+      // the resizes were made from it at full quality). Off when the user
+      // unticked "Fit under 32 MB".
+      const compressed = fitLimit
+        ? await compressOverLimit(run, task, [...videos, task.source], send, ffmpeg, ffprobe) : [];
+      const seconds = (Date.now() - t0) / 1000;
+      log(`resize: ${task.base} done in ${seconds.toFixed(1)}s`);
+      finish(task.id, 'done', { seconds, fraction: 1, compressed, kept: kept.map(t => t.key) });
+    } catch (err) {
+      if (err.cancelled) {
+        log(`resize: ${task.base} cancelled`);
+        finish(task.id, 'cancelled');
+      } else {
+        const tail = (err.stderr || '').trim().split('\n').slice(-8).join(' | ');
+        log(`resize: ${task.base} FAILED after ${((Date.now() - t0) / 1000).toFixed(1)}s — ${err.message}${tail ? ` — stderr: ${tail}` : ''}`);
+        finish(task.id, 'failed', { error: err.message });
       }
     }
+  };
+  const tBatch = Date.now();
+  try {
+    await resizePlan.runPool(tasks, atOnce, resizeTask);
   } finally {
     activeResize = null;
   }
+  log(`resize: batch finished in ${((Date.now() - tBatch) / 1000).toFixed(1)}s`);
   return { results };
 });
 
@@ -863,7 +955,7 @@ ipcMain.handle('compress-render', async (event, { tasks }) => {
   const ffprobe = resizeBinary('ffprobe');
   const send = payload => { if (!event.sender.isDestroyed()) event.sender.send('resize-progress', payload); };
   log(`compress: batch of ${tasks.length} task(s), ffmpeg=${ffmpeg}`);
-  const run = { cancelled: false, job: null };
+  const run = { cancelled: false, jobs: new Set() };
   activeResize = run;
   const results = [];
   const finish = (id, state, extra = {}) => {
@@ -899,14 +991,14 @@ ipcMain.handle('compress-render', async (event, { tasks }) => {
 ipcMain.handle('resize-cancel', () => {
   if (!activeResize) return false;
   activeResize.cancelled = true;
-  if (activeResize.job) activeResize.job.cancel();
-  log('resize: cancel requested');
+  activeResize.jobs.forEach(job => job.cancel());
+  log(`resize: cancel requested (${activeResize.jobs.size} running)`);
   return true;
 });
 
 // Quitting mid-render must not leave a .resizing temp (or a running ffmpeg) behind.
 app.on('before-quit', () => {
-  if (activeResize && activeResize.job) activeResize.job.kill();
+  if (activeResize) activeResize.jobs.forEach(job => job.kill());
 });
 
 // Finds a directory whose basename EXACTLY equals `name`, anywhere under `dir`.

@@ -125,6 +125,7 @@
     <div id="task-panel-body">
       <div id="task-panel-preview"></div>
       <div id="task-panel-meta"></div>
+      <div id="task-panel-warnings"></div>
       <div id="task-panel-links"></div>
       <div class="task-panel-label">Brief <button id="task-panel-copy-brief-btn" data-icon="copy">Copy</button></div>
       <div id="task-panel-brief"></div>
@@ -234,6 +235,17 @@
         <button id="browse-dir-btn">Browse…</button>
       </div>
 
+      <h2>Resize</h2>
+      <p>How many tasks Resize renders at once. Automatic is 3, or fewer on a computer with under 12 CPU cores or 18 GB of memory; more than 3 was not faster in tests.</p>
+      <select id="resize-concurrency-select">
+        <option value="">Automatic</option>
+        <option value="1">1 at a time</option>
+        <option value="2">2 at once</option>
+        <option value="3">3 at once</option>
+        <option value="4">4 at once</option>
+        <option value="5">5 at once</option>
+      </select>
+
       <h2>Google Drive Account</h2>
       <p>Opens Drive links with this account index (drive.google.com/drive/u/N/...) so they land in the right Google account — leave blank to open links as-is:</p>
       <input type="number" id="drive-account-index-input" min="0" placeholder="e.g. 2">
@@ -263,6 +275,10 @@
           <button id="claude-connect-btn" type="button" class="primary">Connect to Claude Desktop</button>
           <button id="claude-disconnect-btn" type="button" data-icon="close">Disconnect</button>
           <button id="claude-code-copy-btn" type="button" data-icon="copy" title="Copies the &quot;claude mcp add&quot; command; paste it in a terminal">Claude Code command</button>
+        </div>
+        <div id="reference-row">
+          <button id="reference-refresh-btn" type="button" data-icon="refresh" title="Download the Scripts, Models and AI Models tables again (done by itself once a day). Claude reads them, and HiggTable warns when a task uses a model of another app.">Refresh Scripts &amp; Models</button>
+          <span id="reference-status"></span>
         </div>
       </div>
 
@@ -399,6 +415,7 @@
   <script src="workload-data.js"></script>
   <script src="resize-plan.js"></script>
   <script src="readiness-data.js"></script>
+  <script src="reference-data.js"></script>
   <script src="records-sync.js"></script>
   <script src="icons.js"></script>
   <script src="pack-data.js"></script>

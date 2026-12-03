@@ -133,3 +133,30 @@ describe('repeat renders (_9x16_1)', () => {
     expect(handed.warning).toBeNull();
   });
 });
+
+describe('model warnings', () => {
+  const { readinessFlag, readinessTitle } = require('../renderer/readiness-data');
+  const problem = { modelId: 'M60', short: 'M60 is for LO', text: 'M60 is a model for LO, but this task is OL' };
+
+  test('a model problem warns but does not block', () => {
+    const files = taskFiles(base, idx);
+    const plain = taskReadiness(video(), files, FIELDS);
+    const r = taskReadiness(video(), files, FIELDS, problem);
+    expect(r.modelWarning).toBe(problem);
+    expect(r.ready).toBe(plain.ready);
+    expect(r.missing).toEqual(plain.missing);
+    expect(readinessFlag(r)).toBe('⚠ M60 is for LO');
+    expect(readinessTitle(r).split('\n')[0]).toBe('M60 is a model for LO, but this task is OL');
+    expect(stepSummary([r, plain]).modelWarnings).toBe(1);
+  });
+  test('handed-in tasks are not flagged', () => {
+    const r = taskReadiness(video({ Status: 'Done' }), taskFiles(base, idx), FIELDS, problem);
+    expect(r.modelWarning).toBeNull();
+    expect(readinessFlag(r)).toBeNull();
+    expect(readinessTitle(r)).toBe('');
+  });
+  test('no flag without a warning', () => {
+    expect(readinessFlag(taskReadiness(video(), taskFiles(base, idx), FIELDS))).toBeNull();
+    expect(readinessFlag(null)).toBeNull();
+  });
+});

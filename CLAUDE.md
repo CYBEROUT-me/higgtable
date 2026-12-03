@@ -114,7 +114,7 @@ The browser loads it with a `<script>` tag **before `app.js`**, so its functions
 are globals there. Jest `require`s the same file. Add the `<script>` tag in
 `index.html` (current order: notifications-data, dashboard-data, markdown-data,
 drive-links, ratio-fix, task-refs, task-search, link-paste, autofill-data,
-workload-data, resize-plan, readiness-data, records-sync, icons, pack-data, app,
+workload-data, resize-plan, readiness-data, reference-data, records-sync, icons, pack-data, app,
 canvas-data, canvas; performance-data right after dashboard-data, drive-index
 right after drive-links) and add
 `tests/<name>.test.js`.
@@ -137,7 +137,8 @@ right after drive-links) and add
   `~/Library/Application Support/HiggTable/`): `apiKey` (Airtable PAT),
   `workingDirectory`, `driveAccountIndex`, `driveRootFolderId`, `rcloneRemote`,
   `driveCodeApps`, `driveFolderIds`, `autoFixRatio`, `resizeCustomSizes`
-  (last 5 custom resize sizes, e.g. `"1200x628"`), `selectedDesigner`
+  (last 5 custom resize sizes, e.g. `"1200x628"`), `resizeConcurrency`
+  (Resize tasks at once, 1–5; empty = automatic), `selectedDesigner`
   (Settings → Claude → "I am"), `lastRunVersion` (spots an update). Saved via the
   `save-settings` IPC, which **merges** with the existing contents.
 - `higgtable.log` sits in the same folder. Both main (`log()`) and the
@@ -332,8 +333,16 @@ right after drive-links) and add
     contain-scaled, centred. 1x1 is the centre crop of the 16x9 composite;
     custom sizes use plain cover/contain. Delivery sizes fixed: 1080×1080,
     1080×1350, 1920×1080; custom = exact pixels, named `<base>_<W>x<H>.mp4`.
-  - One ffmpeg per task, tasks in sequence; encoding matches the source; on
-    macOS the largest output uses h264_videotoolbox. Full-size first-frame PNGs;
+  - One ffmpeg per task, several tasks at once (`resizeConcurrency` +
+    `runPool` in resize-plan.js; automatic = 3, fewer under 12 cores or 18 GB;
+    Settings → Resize picks 1–5). Measured on the owner's M4 Pro (14 cores,
+    24 GB), 10 tasks, 3 sizes + PNGs: 1 at once ~82 s, 2 ~61 s, 3 ~58 s,
+    4 ~59 s, 5 ~63 s; ~1.1 GB RAM per running task. Five VideoToolbox sessions
+    at once worked (`-allow_sw 1` falls back anyway). Compress gained nothing
+    side by side (x264 medium uses every core), so it stays one at a time.
+    `activeResize.jobs` holds every running ffmpeg; Cancel and quit reach all.
+    Encoding matches the source; on macOS the largest output uses
+    h264_videotoolbox. Full-size first-frame PNGs;
     `<base>_9x16.png` only if missing. Temps `.<name>.resizing`, renamed after
     exit 0, deleted on failure/cancel/quit. Existing videos → one Overwrite /
     Don't render prompt per batch. No Airtable writes.
@@ -436,6 +445,26 @@ right after drive-links) and add
   reconnect" (accepted by the owner; check on a Windows PC and note here).
   Reference: first load of the owner's cache (21.5k records) 0.25 s, then
   instant; a search ~60 ms.
+- **Scripts, Models, AI Models** (`reference-data.js`, IPC `reference-refresh`
+  / `reference-cache-read`): the base's `Scripts`, `Models ` (trailing space;
+  names are compared trimmed) and `AI Models` tables, chosen by the owner
+  (`Models TO DO` is a to-do list, not cached). Downloaded whole into
+  `userData/reference-cache/<scripts|models|aiModels>.json` when older than a
+  day (at startup and each poll) or on demand (Settings → Claude → Refresh
+  Scripts & Models, ⌘K "Refresh Scripts and Models"); attachments and e-mail
+  fields are dropped. ~3.1k records, 1.4 MB, ~9 s. Tasks point at them by text:
+  `Model ID` (M60 → Models, A34 → AI Models, M0/A0 = none) and `Script ID`,
+  else the name's 4th/5th parts. MCP tools `find_scripts`, `get_script`,
+  `find_models`, `get_model`; `get_task` shows the model, script and warning.
+- **Model-app warning** (`modelWarning`, reference-data.js): the owner's rule
+  (strict per product): a model fits a task when its Project includes the
+  task's Project (else name prefix); `ALL` fits everything; `VCP` fits every
+  app except PL (owner, 3 Dec 2026); PLM = PL. Also warns on `Don't use!`,
+  Model Status `Stopped`, and an `Active till <date>` in the past. A model not in
+  the cache is not judged. Non-blocking, like repeat renders: the Ready column
+  and the panel's list (`readinessFlag` / `readinessTitle`), a line under the
+  panel card (`#task-panel-warnings`, any status), the step-bar ⚠ count and a
+  ⚠ tag on board cards. On 3 Dec 2026 it flagged 5 of 355 open tasks (OL tasks using LO-only M60).
 - **Drive links**: the other Drive feature. Before a
   `drive.google.com/drive/...` link opens, `rewriteDriveLink` inserts
   `/u/<driveAccountIndex>/` (set in Settings, e.g. `2`) so it opens in the

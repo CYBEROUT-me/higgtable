@@ -192,6 +192,7 @@ async function boot() {
   state.driveAccountIndex = settings.driveAccountIndex || '';
   state.driveRootFolderId = settings.driveRootFolderId || '';
   state.rcloneRemote = settings.rcloneRemote || '';
+  state.resizeConcurrency = settings.resizeConcurrency || '';
   const hasKey = await window.app.hasApiKey();
   if (!hasKey) {
     log('boot: no API key, showing settings modal');
@@ -228,6 +229,7 @@ async function init() {
     }
 
     renderStatusChips();
+    await loadReferenceData();
     await primeFromDiskCache();
     await loadTable(state.activeTable);
     log(`init: active table ready (${Date.now() - t0}ms elapsed), syncing and preloading the rest in background`);
@@ -251,6 +253,7 @@ async function init() {
     checkDeadlineAlerts();
     snapshotSeenIds();
     startPolling();
+    refreshReferenceData(false);
     requestNotificationPermission();
   } catch (err) {
     log(`init: FAILED after ${Date.now() - t0}ms — ${err.message}`);
@@ -532,6 +535,7 @@ async function pollForUpdates() {
   try {
     await pollAllTables();
     checkDeadlineAlerts();
+    refreshReferenceData(false); // downloads only once a day
     log(`pollForUpdates: cycle finished in ${Date.now() - t0}ms`);
   } finally {
     pollInFlight = false;
@@ -968,9 +972,10 @@ function render() {
       const td = tr.insertCell();
       const r = readinessFor(rec, readyFieldNames);
       if (r) {
-        td.textContent = r.promote ? `⚠ ${r.warning}` : readinessLabel(r);
-        td.className = `ready-cell ${r.handedIn ? 'muted' : r.ready && !r.promote ? 'ok' : 'warn'}`;
-        td.title = r.handedIn ? '' : [r.warning, ...r.missing.map(i => i.label)].filter(Boolean).join('\n');
+        const flag = readinessFlag(r);
+        td.textContent = flag || readinessLabel(r);
+        td.className = `ready-cell ${r.handedIn ? 'muted' : r.ready && !flag ? 'ok' : 'warn'}`;
+        td.title = readinessTitle(r);
       }
     }
   });
@@ -1190,6 +1195,14 @@ function boardCard(rec, ordered, today) {
     tag.textContent = rec.fields['Type'];
     meta.append(tag);
   }
+  const modelProblem = rec.fields['Status'] !== 'To accept' ? modelWarningFor(rec) : null;
+  if (modelProblem) {
+    const warn = document.createElement('span');
+    warn.className = 'meta-tag model-warning-tag';
+    warn.textContent = `⚠ ${modelProblem.modelId}`;
+    warn.title = modelProblem.text;
+    meta.append(warn);
+  }
   body.append(name, meta);
   card.append(thumb, body);
 
@@ -1391,6 +1404,88 @@ function updateBulkActionsBar() {
 // One walk of the working directory, refreshed on focus (at most every 30 s),
 // after Resize/Compress/Autofill and when the folder changes.
 
+// ── Scripts, Models, AI Models (reference-data.js) ───────────────────────
+// main.js keeps them in userData/reference-cache, downloading them again when
+// older than a day; the renderer needs only the models, to warn when a task
+// uses a model meant for another app. Scripts are for Claude.
+let modelIndex = new Map();
+let referenceStatus = {}; // kind -> { syncedAt, count }
+
+async function loadReferenceData() {
+  try {
+    const cache = await window.app.readReferenceCache(['models', 'aiModels', 'scripts']);
+    modelIndex = buildModelIndex({
+      models: cache.models && cache.models.records, aiModels: cache.aiModels && cache.aiModels.records,
+    });
+    referenceStatus = {};
+    REFERENCE_KINDS.forEach(kind => {
+      const c = cache[kind];
+      if (c) referenceStatus[kind] = { syncedAt: c.syncedAt, count: (c.records || []).length };
+    });
+    log(`loadReferenceData: ${modelIndex.size} models indexed`);
+  } catch (err) {
+    log(`loadReferenceData: FAILED — ${err.message}`);
+  }
+}
+
+// Downloads the reference tables that are older than a day (every one with
+// `force`), then re-reads them. Returns main's per-table result.
+let referenceRefreshBusy = false;
+async function refreshReferenceData(force = false) {
+  if (!state.baseId || (referenceRefreshBusy && !force)) return null;
+  referenceRefreshBusy = true;
+  try {
+    const result = await window.airtable.refreshReferenceTables(state.baseId, force);
+    const kinds = Object.keys(result || {});
+    if (kinds.some(k => result[k].refreshed)) {
+      await loadReferenceData();
+      render();
+    }
+    kinds.filter(k => result[k].error).forEach(k => log(`refreshReferenceData: ${k} FAILED — ${result[k].error}`));
+    return result;
+  } catch (err) {
+    log(`refreshReferenceData: FAILED — ${err.message}`);
+    if (force) throw err;
+    return null;
+  } finally {
+    referenceRefreshBusy = false;
+    renderReferenceStatus();
+  }
+}
+
+function modelWarningFor(rec) {
+  return modelIndex.size ? modelWarning(rec, modelIndex, new Date()) : null;
+}
+
+// Settings → Claude: when the tables were last downloaded.
+function renderReferenceStatus() {
+  const el = document.getElementById('reference-status');
+  if (!el) return;
+  const parts = REFERENCE_TABLES.filter(t => referenceStatus[t.kind])
+    .map(t => `${t.label} ${referenceStatus[t.kind].count}`);
+  const times = REFERENCE_KINDS.map(k => referenceStatus[k] && referenceStatus[k].syncedAt).filter(Boolean);
+  el.textContent = referenceRefreshBusy ? 'Downloading…'
+    : parts.length ? `${parts.join(' · ')} · updated ${formatShortDateTime(Math.min(...times))}` : 'Not downloaded yet';
+}
+
+function formatShortDateTime(ms) {
+  const d = new Date(ms);
+  return `${d.toLocaleDateString(undefined, { day: 'numeric', month: 'short' })} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+async function refreshReferenceDataNow() {
+  toast('Downloading Scripts, Models and AI Models…');
+  try {
+    const result = await refreshReferenceData(true);
+    if (!result) return;
+    const failed = Object.keys(result).filter(k => result[k].error);
+    if (failed.length) toastError(`Could not download ${failed.map(k => `${k}: ${result[k].error}`).join('; ')}`);
+    else toast(`Updated ${REFERENCE_TABLES.map(t => `${t.label} (${result[t.kind] ? result[t.kind].count : 0})`).join(', ')}`);
+  } catch (err) {
+    toastError(`Could not download Scripts and Models: ${err.message}`);
+  }
+}
+
 let taskFileIndex = null;
 let taskFileIndexAt = 0;
 let taskFileIndexBusy = false;
@@ -1421,7 +1516,7 @@ function readinessFieldNames() {
 
 function readinessFor(rec, fieldNames = readinessFieldNames()) {
   if (!taskFileIndex || !rec.fields['Name']) return null;
-  return taskReadiness(rec, taskFiles(stripAspectRatio(rec.fields['Name']), taskFileIndex), fieldNames);
+  return taskReadiness(rec, taskFiles(stripAspectRatio(rec.fields['Name']), taskFileIndex), fieldNames, modelWarningFor(rec));
 }
 
 const STEP_LABELS = { resize: 'Resize', compress: 'Compress', autofill: 'Autofill', accept: 'To Accept' };
@@ -1435,9 +1530,12 @@ function renderStepButtons() {
   const list = selected.map(r => readinessFor(r, fieldNames)).filter(Boolean);
   const sum = list.length ? stepSummary(list) : null;
   const countEl = document.getElementById('bulk-actions-count');
-  countEl.textContent = `${state.selectedIds.size} selected${sum && sum.warnings ? ` · ⚠ ${sum.warnings}` : ''}`;
-  countEl.title = sum && sum.warnings
-    ? `${sum.warnings} task${sum.warnings === 1 ? ' has' : 's have'} a newer After Effects render (_9x16_1.mp4) next to the master. Open the task to use it as the master.` : '';
+  const flagged = sum ? list.filter(r => readinessFlag(r)).length : 0;
+  countEl.textContent = `${state.selectedIds.size} selected${flagged ? ` · ⚠ ${flagged}` : ''}`;
+  countEl.title = [
+    sum && sum.warnings && `${sum.warnings} task${sum.warnings === 1 ? ' has' : 's have'} a newer After Effects render (_9x16_1.mp4) next to the master. Open the task to use it as the master.`,
+    sum && sum.modelWarnings && `${sum.modelWarnings} task${sum.modelWarnings === 1 ? ' uses' : 's use'} a model meant for another app, or one marked Stopped / Don't use.`,
+  ].filter(Boolean).join('\n');
   const statusText = {
     resize: sum && (sum.resize ? `${sum.resize} need sizes` : 'sizes ✓'),
     compress: sum && (sum.compress ? `${sum.compress} over 32 MB` : 'under 32 MB ✓'),
@@ -1533,6 +1631,7 @@ function renderTaskPanel() {
   briefEl.innerHTML = description ? renderMarkdownLite(String(description)) : 'No brief';
   briefEl.classList.toggle('muted', !description);
   renderTaskPanelCard(rec);
+  renderTaskPanelWarnings(rec);
   renderTaskPanelLinks(rec);
 
   const line = (label, value, cls) => {
@@ -1623,6 +1722,25 @@ function renderTaskPanelCard(rec) {
   });
 }
 
+// Under the card: the model warning (reference-data.js), shown whatever the
+// task's status and whether or not the working directory has been scanned.
+function renderTaskPanelWarnings(rec) {
+  const el = document.getElementById('task-panel-warnings');
+  el.replaceChildren();
+  const w = modelWarningFor(rec);
+  if (!w) return;
+  const row = document.createElement('div');
+  row.className = `repeat-warning model-warning${COMPLETED_STATUSES.includes(rec.fields['Status'] || '') ? ' mild' : ''}`;
+  row.innerHTML = iconSvg('warning');
+  const text = document.createElement('span');
+  text.textContent = `${w.text}.`;
+  const m = w.model;
+  text.title = `${m.kind === 'models' ? 'Models' : 'AI Models'} → ${w.modelId}: Project ${m.projects.join(', ') || '—'}`
+    + `${m.status ? `, ${m.status}` : ''}${m.perf ? `, Perf ${m.perf}` : ''}`;
+  row.append(text);
+  el.append(row);
+}
+
 // Buttons for the task's links: Drive (Creative Link), Figma (Figma/Canvas
 // link) and REF, each shown only when the field has a link. Field names are
 // resolved against the live schema; LB spells its Figma column "Figmа Link"
@@ -1670,9 +1788,10 @@ function renderTaskPanelSelection() {
     const status = document.createElement('span');
     const ready = readinessFor(r, fieldNames);
     if (ready) {
-      status.textContent = ready.promote ? `⚠ ${ready.warning}` : readinessLabel(ready);
-      status.className = ready.handedIn ? 'muted' : ready.ready && !ready.promote ? 'ok' : 'warn';
-      status.title = ready.handedIn ? '' : [ready.warning, ...ready.missing.map(i => i.label)].filter(Boolean).join('\n');
+      const flag = readinessFlag(ready);
+      status.textContent = flag || readinessLabel(ready);
+      status.className = ready.handedIn ? 'muted' : ready.ready && !flag ? 'ok' : 'warn';
+      status.title = readinessTitle(ready);
     }
     row.append(name, status);
     row.addEventListener('click', () => selectSingleTask(r));
@@ -3150,6 +3269,7 @@ const PALETTE_COMMANDS = [
     recs.forEach(r => requestPreviewRefresh(r, { force: true }));
     toast(`Reloading ${recs.length} preview${recs.length === 1 ? '' : 's'}…`);
   } },
+  { label: 'Refresh Scripts and Models', icon: 'refresh', run: () => refreshReferenceDataNow() },
   { label: 'Settings', icon: 'settings', run: clickById('settings-btn') },
 ];
 // Commands built from what is loaded: every status (set it on the selection,
@@ -4976,9 +5096,11 @@ function showSettingsModal(forced = false) {
   document.getElementById('drive-account-index-input').value = state.driveAccountIndex || '';
   document.getElementById('drive-root-input').value = state.driveRootFolderId ? driveFolderLink(state.driveRootFolderId) : '';
   document.getElementById('rclone-remote-input').value = state.rcloneRemote || '';
+  document.getElementById('resize-concurrency-select').value = String(state.resizeConcurrency || '');
   document.getElementById('drive-check-status').textContent = '';
   refreshDriveConnectStatus();
   refreshClaudeSection();
+  renderReferenceStatus();
   document.getElementById('api-key-input').focus();
 }
 
@@ -5368,6 +5490,11 @@ document.getElementById('rclone-remote-input').addEventListener('change', async 
   state.rcloneRemote = value;
   await window.app.saveSettings({ rcloneRemote: value });
 });
+document.getElementById('resize-concurrency-select').addEventListener('change', async e => {
+  state.resizeConcurrency = e.target.value ? Number(e.target.value) : '';
+  await window.app.saveSettings({ resizeConcurrency: state.resizeConcurrency || null });
+  log(`resize-concurrency: ${state.resizeConcurrency || 'automatic'}`);
+});
 // Settings: whether the rclone remote exists, and a button that creates it
 // (rclone opens Google's sign-in in the browser and waits for it).
 async function refreshDriveConnectStatus() {
@@ -5498,6 +5625,11 @@ document.getElementById('claude-code-copy-btn').addEventListener('click', async 
   } catch (err) {
     toastError(`Claude: ${err.message}`);
   }
+});
+document.getElementById('reference-refresh-btn').addEventListener('click', async e => {
+  const btn = e.currentTarget;
+  btn.disabled = true;
+  try { await refreshReferenceDataNow(); } finally { btn.disabled = false; }
 });
 // On Windows an update most likely closed the server Claude was running.
 window.app.claudeStatus().then(st => {

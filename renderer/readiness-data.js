@@ -88,7 +88,9 @@ function hasValue(v) {
 // Checklist for one task. Each item: { key, label, done, step }, where step is
 // the step-bar action that fixes it ('resize' | 'compress' | 'autofill').
 // A task already handed in (To accept / Done) counts as ready.
-function taskReadiness(rec, files, fieldNames) {
+// `modelProblem` is reference-data.js's modelWarning for the task (or null):
+// like a repeat render it warns but never blocks.
+function taskReadiness(rec, files, fieldNames, modelProblem = null) {
   const f = rec.fields;
   const handedIn = HANDED_IN_STATUSES.includes(f['Status'] || '');
   const items = [];
@@ -109,7 +111,24 @@ function taskReadiness(rec, files, fieldNames) {
   // it is shown wherever readiness is, since the master may be the old render.
   const warning = !isStatTask(rec) && !handedIn ? repeatWarning(files.repeats) : null;
   const promote = warning ? repeatToPromote(files.repeats) : null;
-  return { handedIn, items, missing, ready: handedIn || !missing.length, warning, promote };
+  const modelWarning = handedIn ? null : modelProblem || null;
+  return { handedIn, items, missing, ready: handedIn || !missing.length, warning, promote, modelWarning };
+}
+
+// The "⚠ …" text the Ready column and the panel's list show instead of the
+// readiness label, or null. A newer repeat render comes first: it changes
+// which file gets delivered.
+function readinessFlag(r) {
+  if (!r || r.handedIn) return null;
+  if (r.promote) return `⚠ ${r.warning}`;
+  if (r.modelWarning) return `⚠ ${r.modelWarning.short}`;
+  return null;
+}
+
+// Tooltip for a readiness result: warnings first, then what is missing.
+function readinessTitle(r) {
+  if (!r || r.handedIn) return '';
+  return [r.warning, r.modelWarning && r.modelWarning.text, ...r.missing.map(i => i.label)].filter(Boolean).join('\n');
 }
 
 // Short text for the Ready column.
@@ -137,6 +156,7 @@ function stepSummary(list) {
     autofillFields: Object.keys(fieldsMissing),
     accept: open.length,
     warnings: open.filter(r => r.promote).length,
+    modelWarnings: open.filter(r => r.modelWarning).length,
   };
   summary.next = summary.resize ? 'resize' : summary.compress ? 'compress' : summary.autofill ? 'autofill'
     : summary.accept ? 'accept' : null;
@@ -146,6 +166,6 @@ function stepSummary(list) {
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     READY_VIDEO_SIZES, READY_LIMIT_BYTES, buildFileIndex, isStatTask, taskFiles, taskReadiness,
-    readinessLabel, stepSummary, findRepeatRenders, repeatToPromote, masterNameForRepeat, repeatWarning,
+    readinessLabel, readinessFlag, readinessTitle, stepSummary, findRepeatRenders, repeatToPromote, masterNameForRepeat, repeatWarning,
   };
 }

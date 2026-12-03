@@ -499,6 +499,42 @@ function pickResizeSource(taskName, paths) {
   return { error: 'ambiguous', paths: list };
 }
 
+// ── Tasks at once ─────────────────────────────────────────────────────────
+// Resize runs several tasks side by side: each ffmpeg spends part of its time
+// in filters that use one core (the blur and the full-size vignette), so two
+// or three at once fill the CPU. Measured on an M4 Pro (14 cores, 24 GB), 10
+// tasks of 15-59 s, 3 sizes + PNGs: 1 at once ~82 s, 2 ~61 s, 3 ~58 s, 4 ~59 s,
+// 5 ~63 s; each running task holds ~1.1 GB. Compress gained nothing (x264
+// -preset medium already uses every core), so it stays one at a time.
+const MAX_RESIZE_CONCURRENCY = 5;
+const AUTO_RESIZE_CONCURRENCY = 3;
+const CORES_PER_RESIZE_TASK = 4;
+const MEMORY_PER_RESIZE_TASK = 6 * 1024 ** 3; // leaves room for the app, AE and Airtable
+
+// `setting` is settings.json's resizeConcurrency: 1-5, or empty for automatic
+// (3, fewer on a machine with under 12 cores or 18 GB).
+function resizeConcurrency(setting, cpuCount, totalMemBytes) {
+  const n = Number(setting);
+  if (Number.isInteger(n) && n >= 1) return Math.min(n, MAX_RESIZE_CONCURRENCY);
+  const byCpu = Math.floor((Number(cpuCount) || 1) / CORES_PER_RESIZE_TASK);
+  const byMemory = Math.floor((Number(totalMemBytes) || 0) / MEMORY_PER_RESIZE_TASK);
+  return Math.max(1, Math.min(AUTO_RESIZE_CONCURRENCY, byCpu, byMemory));
+}
+
+// Runs `worker` over `items` with at most `limit` at once, in order of
+// starting. Resolves when every one has finished; a worker should not throw
+// (Resize turns each task's failure into a result).
+async function runPool(items, limit, worker) {
+  let next = 0;
+  const lanes = Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, async () => {
+    while (next < items.length) {
+      const item = items[next++];
+      await worker(item);
+    }
+  });
+  await Promise.all(lanes);
+}
+
 // ── Progress and text ─────────────────────────────────────────────────────
 
 // One line of `-progress pipe:1` output → fraction done, or null. Older builds
@@ -537,5 +573,6 @@ if (typeof module !== 'undefined' && module.exports) {
     isNineBySixteen, layerGeometry, backgroundChain, parseProbe, chooseEncoders,
     resizeOutputName, sourcePreviewName, buildResizePlan, pickResizeSource, progressFromLine,
     resizeSummary, compressSummary, formatSeconds,
+    MAX_RESIZE_CONCURRENCY, AUTO_RESIZE_CONCURRENCY, resizeConcurrency, runPool,
   };
 }

@@ -6,13 +6,19 @@
 //
 // Shapes:
 //   Source = { tableName: 'VCP Creatives', syncedAt: <ms>, records: [{ id, createdTime?, fields }] }
-//   ctx    = { sources: Source[], defaultDesigner: string, now: Date }
+//   ctx    = { sources: Source[], defaultDesigner: string, now: Date,
+//             references?: { scripts?, models?, aiModels? } }, each
+//             { tableName, syncedAt, records } from userData/reference-cache
 // Every tool returns { text, isError }.
 
 const { searchTasks, normalizeForSearch, compareTaskNames, MIN_QUERY_LENGTH } = require('./task-search.js');
 const { briefFromDescription } = require('./markdown-data.js');
 const { resolveFieldName } = require('./task-refs.js');
 const { computeWorkload, WORKLOAD_STATUSES } = require('./workload-data.js');
+const {
+  REFERENCE_TABLES, normalizeRefId, taskModelId, taskScriptId, buildModelIndex, modelWarning, modelFitsApp,
+  projectList, VCP_EXCLUDED_APPS,
+} = require('./reference-data.js');
 
 const STALE_AFTER_MS = 24 * 60 * 60 * 1000;
 const OPEN_STATUSES = ['Rework', 'Ready for Design', 'In work'];
@@ -189,7 +195,8 @@ function linkFields(source) {
 
 const httpLink = v => (/^https?:\/\//i.test(String(v || '').trim()) ? String(v).trim() : '');
 
-function taskDetails(t, sources, now) {
+function taskDetails(t, ctx) {
+  const { sources, now } = ctx;
   const f = t.rec.fields;
   const source = sources.find(s => s.tableName === t.table);
   const links = linkFields(source);
@@ -203,6 +210,7 @@ function taskDetails(t, sources, now) {
     ['Type', f.Type],
     ['Format', f.Format],
     ['Project', f.Project],
+    ...referenceRows(t.rec, ctx),
     ['Date', f.Date],
     ['Date Done', f['Date Done']],
     ['Hours', f.Hours],
@@ -232,10 +240,10 @@ function getTask(ctx, { task } = {}) {
   let hit = null;
   if (RECORD_ID_PATTERN.test(wanted)) hit = flat.find(t => t.id === wanted) || null;
   if (!hit) hit = flat.find(t => normalizeForSearch(t.name) === normalizeForSearch(wanted)) || null;
-  if (hit) return result(taskDetails(hit, sources, now));
+  if (hit) return result(taskDetails(hit, ctx));
 
   const matches = searchTasks(wanted, flat, { limit: Infinity });
-  if (matches.length === 1) return result(taskDetails(matches[0], sources, now));
+  if (matches.length === 1) return result(taskDetails(matches[0], ctx));
   if (!matches.length) return result(`No task matches "${wanted}".\n\n${freshnessText(sources, now)}`, true);
   const shown = matches.slice(0, SEVERAL_SHOWN).map(t => taskLine(t.rec, t.table, now));
   if (matches.length > SEVERAL_SHOWN) shown.push(`…and ${matches.length - SEVERAL_SHOWN} more`);
@@ -281,7 +289,254 @@ function workload(ctx, { table, product } = {}) {
   return result(`${body}\n\n${freshnessText(sources, now)}`);
 }
 
+// ── Scripts, Models and AI Models ──────────────────────────────────────────
+// Cached by HiggTable once a day (reference-cache); tasks point at them by id:
+// Model ID M60 / A34, Script ID S2019.
+
+const REFERENCE_STALE_AFTER_MS = 2 * DAY_MS;
+const REFERENCE_LIMIT_DEFAULT = 20;
+const USED_IN_SHOWN = 5;
+const SNIPPET_LENGTH = 140;
+
+const referenceLabel = kind => (REFERENCE_TABLES.find(t => t.kind === kind) || {}).label || kind;
+const refSource = (ctx, kind) => {
+  const s = ctx.references && ctx.references[kind];
+  return s && Array.isArray(s.records) ? s : null;
+};
+const noReferenceText = labels =>
+  `No ${labels.join(' / ')} data yet. Open an up-to-date HiggTable once while online: it downloads Scripts, Models and AI Models and refreshes them daily.`;
+
+function referenceFreshness(ctx, kinds) {
+  const have = kinds.map(k => [k, refSource(ctx, k)]).filter(([, s]) => s);
+  if (!have.length) return '';
+  const lines = [`From HiggTable · ${have.map(([k, s]) => `${referenceLabel(k)} synced ${formatSyncTime(s.syncedAt)}`).join(', ')}`];
+  have.forEach(([k, s]) => {
+    const age = ctx.now.getTime() - s.syncedAt;
+    if (age <= REFERENCE_STALE_AFTER_MS) return;
+    const days = Math.floor(age / DAY_MS);
+    lines.push(`${referenceLabel(k)} was last synced ${days} days ago; open HiggTable to refresh it.`);
+  });
+  return lines.join('\n');
+}
+
+// Rich text arrives with Airtable's markdown escapes (\_ etc.).
+const cleanText = v => briefFromDescription(Array.isArray(v) ? v.join(', ') : v);
+const oneLine = (v, max = SNIPPET_LENGTH) => {
+  const t = cleanText(v).replace(/\s+/g, ' ').trim();
+  return t.length > max ? `${t.slice(0, max - 1)}…` : t;
+};
+const idNumber = id => Number(String(id || '').replace(/\D/g, '')) || 0;
+const projectKey = p => (String(p).trim().toUpperCase() === 'PLM' ? 'PL' : String(p).trim().toUpperCase());
+
+// Every string value of a record, for "contains" searches.
+function searchableText(fields) {
+  return normalizeForSearch(Object.values(fields || {})
+    .map(v => (Array.isArray(v) ? v.filter(x => typeof x === 'string').join(' ') : typeof v === 'string' || typeof v === 'number' ? String(v) : ''))
+    .join('\n'));
+}
+
+// Tasks across the cached tables whose model / script id is `id`, newest first.
+function tasksUsing(sources, id, idOf) {
+  const out = [];
+  sources.forEach(s => s.records.forEach(r => {
+    if (r.fields && r.fields.Name && idOf(r) === id) out.push({ rec: r, table: s.tableName });
+  }));
+  return out.sort((a, b) => String(b.rec.createdTime || '').localeCompare(String(a.rec.createdTime || ''))
+    || compareTaskNames(b.rec.fields.Name, a.rec.fields.Name));
+}
+
+function usedInText(ctx, id, idOf) {
+  if (!ctx.sources.length) return '';
+  const used = tasksUsing(ctx.sources, id, idOf);
+  if (!used.length) return `Used in no cached task.`;
+  const byApp = {};
+  used.forEach(u => { const app = String(u.rec.fields.Name).split('_')[0]; byApp[app] = (byApp[app] || 0) + 1; });
+  const apps = Object.entries(byApp).sort((a, b) => b[1] - a[1]).map(([a, n]) => `${a} ${n}`).join(', ');
+  const latest = used.slice(0, USED_IN_SHOWN).map(u => `  ${taskLine(u.rec, u.table, ctx.now)}`);
+  return `Used in ${used.length} task${used.length === 1 ? '' : 's'} (${apps}). Latest:\n${latest.join('\n')}`;
+}
+
+// Model / Script lines for get_task, once those tables have been downloaded
+// (the id itself is in the task name already).
+function referenceRows(rec, ctx) {
+  const rows = [];
+  const modelId = taskModelId(rec);
+  if (modelId) {
+    const kind = modelId[0] === 'M' ? 'models' : 'aiModels';
+    const src = refSource(ctx, kind);
+    const hit = src && src.records.find(r => normalizeRefId(r.fields[kind === 'models' ? 'ID' : 'AI Model ID']) === modelId);
+    const facts = hit ? [projectList(hit.fields.Project).join(', '), hit.fields['Model Status'], hit.fields['Perf Status'] && `Perf ${hit.fields['Perf Status']}`].filter(Boolean) : [];
+    if (src) rows.push(['Model', hit ? `${modelId} (${referenceLabel(kind)}: ${facts.join(' · ') || 'no project'})` : `${modelId} (not in ${referenceLabel(kind)})`]);
+    const index = buildModelIndex({
+      models: (refSource(ctx, 'models') || {}).records, aiModels: (refSource(ctx, 'aiModels') || {}).records,
+    });
+    const warning = modelWarning(rec, index, ctx.now);
+    if (warning) rows.push(['Warning', warning.text]);
+  }
+  const scriptId = taskScriptId(rec);
+  if (scriptId) {
+    const src = refSource(ctx, 'scripts');
+    const hit = src && src.records.find(r => normalizeRefId(r.fields.ID, 'S') === scriptId);
+    const facts = hit ? [hit.fields.Project, hit.fields['Script Status']].filter(Boolean) : [];
+    if (src) rows.push(['Script', hit ? `${scriptId}${facts.length ? ` (${facts.join(' · ')})` : ''}` : `${scriptId} (not in Scripts)`]);
+  }
+  return rows;
+}
+
+// Matching records: an exact id first, then the rest newest (highest id) first.
+function searchReference(records, idField, letter, query, keep) {
+  const wantedId = normalizeRefId(query, letter) || (/^\s*\d+\s*$/.test(String(query || '')) ? `${letter}${Number(query)}` : '');
+  const q = normalizeForSearch(query);
+  return records
+    .filter(r => keep(r.fields || {}))
+    .map(r => ({ r, exact: !!wantedId && normalizeRefId(r.fields[idField], letter) === wantedId }))
+    // An id ("M60") finds that record only, not M600–M609 by text.
+    .filter(({ r, exact }) => exact || (!wantedId && (!q || searchableText(r.fields).includes(q))))
+    .sort((a, b) => (b.exact - a.exact) || (idNumber(b.r.fields[idField]) - idNumber(a.r.fields[idField])))
+    .map(({ r }) => r);
+}
+
+const pickLimit = limit => Math.min(Math.max(1, Number(limit) || REFERENCE_LIMIT_DEFAULT), FIND_LIMIT_MAX);
+const hasArg = v => v !== undefined && v !== null && String(v).trim() !== '';
+const sameText = (a, b) => normalizeName(a) === normalizeName(b);
+
+const SCRIPT_MAIN_FIELDS = ['ID', 'Project', 'Script Status', 'Status Reason', 'Status Updated', 'Asset Link',
+  "Competitor's Hook/Script", 'win Script'];
+const SCRIPT_TEXT_FIELDS = ['Ours Script', 'Brief for models', 'Comment'];
+const isLanguageField = name => !SCRIPT_MAIN_FIELDS.includes(name) && !SCRIPT_TEXT_FIELDS.includes(name)
+  && /^[A-Z]{2,3}( \([A-Z]{2}\))?$/.test(name);
+
+function scriptLine(r) {
+  const f = r.fields;
+  return [f.ID, f.Project, f['Script Status'], oneLine(f['Ours Script'] || f['Brief for models'] || f.Comment)]
+    .map(v => String(v || '').trim()).filter(Boolean).join(' · ');
+}
+
+function findScripts(ctx, { query, project, status, limit } = {}) {
+  const src = refSource(ctx, 'scripts');
+  if (!src) return result(noReferenceText(['Scripts']));
+  if (!hasArg(query) && !hasArg(project) && !hasArg(status)) {
+    return result('Give a query (a script id like S2019, or words from the script), a project or a status.', true);
+  }
+  if (hasArg(query) && normalizeForSearch(query).length < MIN_QUERY_LENGTH && !/^\s*[sS]?\d+\s*$/.test(query)) {
+    return result(`The search needs at least ${MIN_QUERY_LENGTH} characters.`, true);
+  }
+  const keep = f => (!hasArg(project) || projectKey(f.Project || '') === projectKey(project))
+    && (!hasArg(status) || sameText(f['Script Status'], status));
+  const hits = searchReference(src.records, 'ID', 'S', query, keep);
+  const max = pickLimit(limit);
+  const lines = hits.slice(0, max).map(scriptLine);
+  if (hits.length > max) lines.push(`…and ${hits.length - max} more`);
+  const body = lines.length ? lines.join('\n') : 'No scripts match.';
+  return result(`${body}\n\n${referenceFreshness(ctx, ['scripts'])}`);
+}
+
+function getScript(ctx, { script, language } = {}) {
+  const src = refSource(ctx, 'scripts');
+  if (!src) return result(noReferenceText(['Scripts']));
+  const id = normalizeRefId(script, 'S') || (/^\s*\d+\s*$/.test(String(script || '')) ? `S${Number(script)}` : '');
+  const rec = id && src.records.find(r => normalizeRefId(r.fields.ID, 'S') === id);
+  if (!rec) return result(`No script "${String(script || '').trim()}" in Scripts. Use find_scripts to search.`, true);
+  const f = rec.fields;
+  const languages = Object.keys(f).filter(k => isLanguageField(k) && cleanText(f[k]));
+  const lines = [String(f.ID)];
+  SCRIPT_MAIN_FIELDS.slice(1).forEach(k => { if (cleanText(f[k])) lines.push(`${k}: ${cleanText(f[k])}`); });
+  SCRIPT_TEXT_FIELDS.forEach(k => { if (cleanText(f[k])) lines.push('', `${k === 'Ours Script' ? 'Script' : k}:`, cleanText(f[k])); });
+  if (hasArg(language)) {
+    const want = String(language).trim().toUpperCase();
+    const field = languages.find(k => k.toUpperCase() === want || k.toUpperCase().startsWith(`${want} `) || (want === 'BR' && k === 'PT (BR)'));
+    if (field) lines.push('', `${field}:`, cleanText(f[field]));
+    else lines.push('', `No ${want} translation. Translations: ${languages.join(', ') || 'none'}.`);
+  } else if (languages.length) {
+    lines.push('', `Translations: ${languages.join(', ')} (ask with language).`);
+  }
+  lines.push('', usedInText(ctx, id, taskScriptId), '', referenceFreshness(ctx, ['scripts']));
+  return result(lines.filter((l, i, a) => !(l === '' && a[i - 1] === '')).join('\n').trim());
+}
+
+const MODEL_SUMMARY_FIELDS = ['Gender', 'Age', 'Race', 'Country'];
+
+function modelLine(r, kind) {
+  const f = r.fields;
+  if (kind === 'aiModels') {
+    return [f['AI Model ID'], 'AI model', projectList(f.Project).join(', '), f['AI Service'], f['Avatar Name'] && oneLine(f['Avatar Name'], 40),
+      f.Gender, f['Perf Status'] && `Perf ${f['Perf Status']}`]
+      .map(v => String(v || '').trim()).filter(Boolean).join(' · ');
+  }
+  const looks = projectList(f['Look Type']).slice(0, 4).join(', ');
+  return [f.ID, projectList(f.Project).join(', '), f['Model Status'], f['Perf Status'] && `Perf ${f['Perf Status']}`,
+    MODEL_SUMMARY_FIELDS.map(k => f[k]).filter(Boolean).join(', '), looks]
+    .map(v => String(v || '').trim()).filter(Boolean).join(' · ');
+}
+
+function modelSources(ctx) {
+  return [['models', 'ID', 'M'], ['aiModels', 'AI Model ID', 'A']]
+    .map(([kind, idField, letter]) => ({ kind, idField, letter, src: refSource(ctx, kind) }))
+    .filter(m => m.src);
+}
+
+function findModels(ctx, { query, project, gender, status, limit } = {}) {
+  const all = modelSources(ctx);
+  if (!all.length) return result(noReferenceText(['Models', 'AI Models']));
+  if (!hasArg(query) && !hasArg(project) && !hasArg(gender) && !hasArg(status)) {
+    return result('Give a query (a model id like M60 or A34, a name, a country, a look), a project, a gender or a status.', true);
+  }
+  if (hasArg(query) && normalizeForSearch(query).length < MIN_QUERY_LENGTH && !/^\s*[mMaA]?\d+\s*$/.test(query)) {
+    return result(`The search needs at least ${MIN_QUERY_LENGTH} characters.`, true);
+  }
+  const keep = f => (!hasArg(project) || (modelFitsApp(projectList(f.Project), String(project).trim())
+      && !projectList(f.Project).some(p => /don'?t\s*use/i.test(p))))
+    && (!hasArg(gender) || sameText(f.Gender, gender))
+    && (!hasArg(status) || sameText(f['Model Status'], status) || sameText(f['Perf Status'], status));
+  const max = pickLimit(limit);
+  const hits = [];
+  all.forEach(m => {
+    // A bare number ("60") means an M model; A ids are always written with A.
+    if (/^\s*\d+\s*$/.test(String(query || '')) && m.letter === 'A') return;
+    searchReference(m.src.records, m.idField, m.letter, query, keep).forEach(r => hits.push({ r, kind: m.kind }));
+  });
+  const lines = hits.slice(0, max).map(h => modelLine(h.r, h.kind));
+  if (hits.length > max) lines.push(`…and ${hits.length - max} more`);
+  const scope = hasArg(project) ? `\n(Models that may be used in ${String(project).trim()} tasks: tagged ${String(project).trim()}, ALL${VCP_EXCLUDED_APPS.includes(projectKey(project)) ? '' : ' or VCP'}.)` : '';
+  const body = lines.length ? lines.join('\n') + scope : 'No models match.';
+  return result(`${body}\n\n${referenceFreshness(ctx, all.map(m => m.kind))}`);
+}
+
+function fitsText(projects) {
+  const tags = projects.filter(p => !/don'?t\s*use/i.test(p));
+  if (!tags.length) return '';
+  if (tags.some(p => projectKey(p) === 'ALL')) return 'any app (ALL)';
+  return tags.map(p => (projectKey(p) === 'VCP' ? `VCP (every app except ${VCP_EXCLUDED_APPS.join(', ')})` : p)).join(', ');
+}
+
+function getModel(ctx, { model } = {}) {
+  const all = modelSources(ctx);
+  if (!all.length) return result(noReferenceText(['Models', 'AI Models']));
+  const raw = String(model || '').trim();
+  const id = normalizeRefId(raw, 'MA') || (/^\d+$/.test(raw) ? `M${Number(raw)}` : '');
+  const m = id && all.find(x => x.letter === id[0]);
+  const rec = m && m.src.records.find(r => normalizeRefId(r.fields[m.idField], m.letter) === id);
+  if (!rec) return result(`No model "${raw}" in Models or AI Models. Use find_models to search.`, true);
+  const f = rec.fields;
+  const lines = [`${id} (${referenceLabel(m.kind)})`];
+  const fits = fitsText(projectList(f.Project));
+  if (fits) lines.push(`Fits tasks of: ${fits}`);
+  if (projectList(f.Project).some(p => /don'?t\s*use/i.test(p))) lines.push(`Warning: marked "Don't use!"`);
+  Object.keys(f).filter(k => k !== m.idField).forEach(k => {
+    const v = f[k];
+    if (Array.isArray(v) && v.every(x => typeof x === 'string' && /^rec[A-Za-z0-9]{14}$/.test(x))) {
+      if (v.length) lines.push(`${k}: ${v.length} linked`);
+      return;
+    }
+    const text = typeof v === 'boolean' ? (v ? 'yes' : '') : cleanText(v);
+    if (text) lines.push(`${k}: ${text}`);
+  });
+  lines.push('', usedInText(ctx, id, taskModelId), '', referenceFreshness(ctx, [m.kind]));
+  return result(lines.join('\n').trim());
+}
+
 const TOOL_PREAMBLE = 'Read-only. UT Marketing Team Airtable tasks as last synced by HiggTable on this computer.';
+const REF_PREAMBLE = 'Read-only. UT Marketing Team reference tables (Scripts, Models, AI Models) as last downloaded by HiggTable on this computer.';
 const TABLE_PROP = { type: 'string', description: 'Table short name: VCP, PLM, CMC, LB or OMGF. Omit for all tables.' };
 
 const TOOL_DEFINITIONS = [
@@ -336,9 +591,66 @@ const TOOL_DEFINITIONS = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'find_scripts',
+    description: `${REF_PREAMBLE} Finds scripts in the Scripts table by id (S2019), by words in the script, its brief or comment, by project or by status. One line per script: id, project, status, start of the script.`,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'A script id like S2019, or words from the script.' },
+        project: { type: 'string', description: 'Only scripts of this Project, e.g. VCP, TL, CMC, PLM, LB, ALL.' },
+        status: { type: 'string', description: 'Only scripts with this Script Status: Win, Iterate, Test, Retired or Low data.' },
+        limit: { type: 'integer', minimum: 1, maximum: FIND_LIMIT_MAX, description: `How many to return (default ${REFERENCE_LIMIT_DEFAULT}, max ${FIND_LIMIT_MAX}).` },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'get_script',
+    description: `${REF_PREAMBLE} One script in full: the script text, brief for models, comment, status, which translations exist, and the tasks that use it (Script ID).`,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        script: { type: 'string', description: 'The script id, e.g. S2019.' },
+        language: { type: 'string', description: 'Also return this translation, e.g. ES, DE, FR, PT (BR).' },
+      },
+      required: ['script'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'find_models',
+    description: `${REF_PREAMBLE} Finds models (creators) in the Models and AI Models tables by id (M60, A34), name, username, country, look or comment, or by the app they may be used in, gender or status. One line per model: id, project, status, gender, age, race, country, look.`,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'A model id like M60 or A34, or words such as a name, country or look.' },
+        project: { type: 'string', description: 'Only models that may be used in tasks of this app, e.g. OL (also those tagged ALL, and VCP for every app except PL).' },
+        gender: { type: 'string', description: 'Female or Male.' },
+        status: { type: 'string', description: 'Model Status (Active, Stopped) or Perf Status (Win, Iterate, Test, Retired, Low data).' },
+        limit: { type: 'integer', minimum: 1, maximum: FIND_LIMIT_MAX, description: `How many to return (default ${REFERENCE_LIMIT_DEFAULT}, max ${FIND_LIMIT_MAX}).` },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'get_model',
+    description: `${REF_PREAMBLE} One model in full: the apps it may be used in, status, performance, look and the creator's details from Models or AI Models, and the tasks that use it (Model ID).`,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        model: { type: 'string', description: 'The model id, e.g. M60 or A34.' },
+      },
+      required: ['model'],
+      additionalProperties: false,
+    },
+  },
 ];
 
-const TOOL_HANDLERS = { find_tasks: findTasks, get_task: getTask, my_tasks: myTasks, workload };
+const TOOL_HANDLERS = {
+  find_tasks: findTasks, get_task: getTask, my_tasks: myTasks, workload,
+  find_scripts: findScripts, get_script: getScript, find_models: findModels, get_model: getModel,
+};
 
 function runTool(name, args, ctx) {
   const handler = Object.prototype.hasOwnProperty.call(TOOL_HANDLERS, name) ? TOOL_HANDLERS[name] : null;
@@ -350,6 +662,7 @@ if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     STALE_AFTER_MS, OPEN_STATUSES, NO_CACHE_TEXT,
     shortTableName, freshnessText, taskLine, resolveDesigner,
-    findTasks, getTask, myTasks, workload, TOOL_DEFINITIONS, runTool,
+    findTasks, getTask, myTasks, workload, findScripts, getScript, findModels, getModel,
+    referenceFreshness, TOOL_DEFINITIONS, runTool,
   };
 }

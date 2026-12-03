@@ -481,3 +481,45 @@ describe('fitLimit off', () => {
     expect(p.args[p.args.indexOf('-b:v') + 1]).toBe('12804800');
   });
 });
+
+describe('tasks at once', () => {
+  const { resizeConcurrency, runPool, MAX_RESIZE_CONCURRENCY } = require('../renderer/resize-plan');
+  const GB = 1024 ** 3;
+
+  test('automatic: 3 on a big machine, fewer on small ones', () => {
+    expect(resizeConcurrency(undefined, 14, 24 * GB)).toBe(3); // the owner's M4 Pro
+    expect(resizeConcurrency('', 16, 32 * GB)).toBe(3);        // a Windows laptop, 16 threads
+    expect(resizeConcurrency(null, 8, 16 * GB)).toBe(2);
+    expect(resizeConcurrency(null, 8, 8 * GB)).toBe(1);
+    expect(resizeConcurrency(null, 4, 64 * GB)).toBe(1);
+    expect(resizeConcurrency(null, 0, 0)).toBe(1);
+  });
+  test('a chosen number wins, capped at 5', () => {
+    expect(resizeConcurrency(5, 4, 8 * GB)).toBe(5);
+    expect(resizeConcurrency('2', 14, 24 * GB)).toBe(2);
+    expect(resizeConcurrency(9, 14, 24 * GB)).toBe(MAX_RESIZE_CONCURRENCY);
+    expect(resizeConcurrency(0, 14, 24 * GB)).toBe(3);
+    expect(resizeConcurrency('x', 14, 24 * GB)).toBe(3);
+  });
+
+  test('runPool keeps at most `limit` running and runs every item once', async () => {
+    let running = 0;
+    let peak = 0;
+    const seen = [];
+    await runPool([1, 2, 3, 4, 5, 6, 7], 3, async n => {
+      running++;
+      peak = Math.max(peak, running);
+      await new Promise(r => setTimeout(r, n % 3));
+      seen.push(n);
+      running--;
+    });
+    expect(peak).toBe(3);
+    expect(seen.sort()).toEqual([1, 2, 3, 4, 5, 6, 7]);
+  });
+  test('runPool with fewer items than lanes, and with none', async () => {
+    const seen = [];
+    await runPool(['a'], 5, async x => { seen.push(x); });
+    expect(seen).toEqual(['a']);
+    await expect(runPool([], 3, async () => {})).resolves.toBeUndefined();
+  });
+});

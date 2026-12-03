@@ -6,6 +6,7 @@ contextBridge.exposeInMainWorld('airtable', {
   getRecords: (baseId, tableId, requestId, modifiedAfter) =>
     ipcRenderer.invoke('get-records', baseId, tableId, requestId, modifiedAfter),
   getRecordsById: (baseId, tableId, ids) => ipcRenderer.invoke('get-records-by-id', baseId, tableId, ids),
+  refreshReferenceTables: (baseId, force) => ipcRenderer.invoke('reference-refresh', baseId, force),
   onRecordsProgress: (callback) => {
     const listener = (_e, payload) => callback(payload);
     ipcRenderer.on('records-progress', listener);
@@ -34,6 +35,7 @@ contextBridge.exposeInMainWorld('app', {
   readRecordsCache:  (key)         => ipcRenderer.invoke('records-cache-read', key),
   writeRecordsCache: (key, data)   => ipcRenderer.invoke('records-cache-write', key, data),
   touchRecordsCache: (key, syncedAt, tableName) => ipcRenderer.invoke('records-cache-touch', key, syncedAt, tableName),
+  readReferenceCache: (kinds)      => ipcRenderer.invoke('reference-cache-read', kinds),
   claudeStatus:      ()            => ipcRenderer.invoke('claude-status'),
   claudeConnect:     (designer)    => ipcRenderer.invoke('claude-connect', designer),
   claudeDisconnect:  ()            => ipcRenderer.invoke('claude-disconnect'),

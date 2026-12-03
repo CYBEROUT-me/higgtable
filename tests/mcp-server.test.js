@@ -114,7 +114,7 @@ describe('stdio round trip', () => {
     const byId = Object.fromEntries(msgs.map(m => [m.id, m]));
     expect(byId[1].result.protocolVersion).toBe('2025-06-18');
     expect(byId[1].result.serverInfo.name).toBe('higgtable');
-    expect(byId[2].result.tools).toHaveLength(4);
+    expect(byId[2].result.tools).toHaveLength(8);
     expect(byId[3].result.isError).toBe(false);
     expect(byId[3].result.content[0].type).toBe('text');
     expect(byId[3].result.content[0].text).toContain('LO_15945_13140_M0_S0_GR_usr_ARI_ILU_Video_VAR_Mix_9x16');

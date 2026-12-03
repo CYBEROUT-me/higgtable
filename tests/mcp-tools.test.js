@@ -237,10 +237,12 @@ describe('workload', () => {
 });
 
 describe('tool definitions and dispatch', () => {
-  test('exposes exactly the four read-only tools', () => {
-    expect(TOOL_DEFINITIONS.map(t => t.name)).toEqual(['find_tasks', 'get_task', 'my_tasks', 'workload']);
+  test('exposes exactly the eight read-only tools', () => {
+    expect(TOOL_DEFINITIONS.map(t => t.name)).toEqual([
+      'find_tasks', 'get_task', 'my_tasks', 'workload', 'find_scripts', 'get_script', 'find_models', 'get_model',
+    ]);
     TOOL_DEFINITIONS.forEach(t => {
-      expect(t.description.startsWith('Read-only. UT Marketing Team Airtable tasks as last synced by HiggTable on this computer.')).toBe(true);
+      expect(t.description.startsWith('Read-only. UT Marketing Team ')).toBe(true);
       expect(t.inputSchema.type).toBe('object');
       expect(t.inputSchema.additionalProperties).toBe(false);
     });
