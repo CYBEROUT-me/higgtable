@@ -41,6 +41,8 @@ function fixture() {
         rec('rec00000000000005', {
           Name: 'PL_7001_7001_M1_S1_EN_usr_KRU_VER_Video_NEW_9x16', Status: 'In work', DES: 'Ivan',
           Description: 'Bright palette',
+          'Moderation Status': 'Approved with edits',
+          'Moderation Comment': 'Remove the logo\\_v1 in the end\nShorter outro',
         }),
         rec('rec00000000000006', {
           Name: 'PL_7002_7001_M1_S1_EN_usr_KRU_VER_Video_VAR_9x16', Status: 'Rework', DES: 'Ivan',
@@ -178,6 +180,16 @@ describe('getTask', () => {
     expect(text).toMatch(/^Several tasks match/);
     expect(text).toContain('LO_15945_13140_');
     expect(text).toContain('LO_15946_13140_');
+  });
+  test('shows the moderation status and Moderation Comment after the brief', () => {
+    const { text } = getTask(ctx(), { task: 'PL_7001' });
+    expect(text).toContain('Moderation: Approved with edits');
+    expect(text).toContain('Brief:\nBright palette\n\nModeration Comment:\nRemove the logo_v1 in the end\nShorter outro');
+  });
+  test('leaves moderation out where the table or the task has none', () => {
+    const text = getTask(ctx(), { task: 'LO_15945' }).text;
+    expect(text).not.toContain('Moderation');
+    expect(getTask(ctx(), { task: 'PL_7002' }).text).not.toContain('Moderation');
   });
   test('reports a task that does not exist', () => {
     const { text, isError } = getTask(ctx(), { task: 'NOPE_1' });

@@ -1,4 +1,4 @@
-const { computeHoursByDesigner, parseHoursValue } = require('../renderer/dashboard-data');
+const { computeHoursByDesigner, parseHoursValue, rankPlaces, medalFor } = require('../renderer/dashboard-data');
 
 test('parseHoursValue converts an Airtable Duration "H:MM" string to decimal hours', () => {
   expect(parseHoursValue('01:00')).toBe(1);
@@ -78,4 +78,21 @@ test('grand total average is weighted across all entries, not an average of per-
 test('empty input returns empty rows and null grand average', () => {
   const result = computeHoursByDesigner([]);
   expect(result).toEqual({ rows: [], totalHours: 0, avgHours: null });
+});
+
+describe('rankPlaces', () => {
+  const rows = list => list.map(([des, total]) => ({ des, total }));
+  test('numbers rows best first, sharing a place on a tie and skipping the next', () => {
+    expect(rankPlaces(rows([['A', 10], ['B', 8], ['C', 8], ['D', 5]]), r => r.total)).toEqual([1, 2, 2, 4]);
+  });
+  test('gives "(unassigned)" and empty rows no place, so they never take a medal', () => {
+    expect(rankPlaces(rows([['(unassigned)', 12], ['A', 10], ['B', 0]]), r => r.total)).toEqual([null, 1, null]);
+  });
+  test('treats hours equal at the printed 0.1 precision as a tie', () => {
+    expect(rankPlaces(rows([['A', 4.04], ['B', 3.96], ['C', 3]]), r => r.total)).toEqual([1, 1, 3]);
+  });
+});
+
+test('medalFor gives gold, silver and bronze to places 1-3 only', () => {
+  expect([1, 2, 3, 4, null].map(medalFor)).toEqual(['gold', 'silver', 'bronze', null, null]);
 });

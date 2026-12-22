@@ -56,6 +56,34 @@ function computeHoursByDesigner(entries) {
   };
 }
 
+// Places for a ranking table, rows already sorted best first. Equal values
+// share a place and the next place is skipped (10, 8, 8, 5 → 1, 2, 2, 4).
+// Rows that `skip` says are not a designer ("(unassigned)") and rows with
+// nothing (value 0) get no place (null), so they never take a medal.
+const UNASSIGNED_DES = '(unassigned)';
+function rankPlaces(rows, valueOf, { skip = r => r.des === UNASSIGNED_DES } = {}) {
+  const places = [];
+  let counted = 0;
+  let prevValue = null;
+  let prevPlace = null;
+  rows.forEach(row => {
+    const v = Number(valueOf(row)) || 0;
+    if (skip(row) || v <= 0) { places.push(null); return; }
+    counted++;
+    // Compared at 0.1 precision, the precision the tables print hours in.
+    const place = prevValue !== null && Math.round(v * 10) === Math.round(prevValue * 10) ? prevPlace : counted;
+    places.push(place);
+    prevValue = v;
+    prevPlace = place;
+  });
+  return places;
+}
+
+// 'gold' | 'silver' | 'bronze' for places 1–3, otherwise null.
+function medalFor(place) {
+  return ({ 1: 'gold', 2: 'silver', 3: 'bronze' })[place] || null;
+}
+
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { computeHoursByDesigner, parseHoursValue };
+  module.exports = { computeHoursByDesigner, parseHoursValue, rankPlaces, medalFor, UNASSIGNED_DES };
 }

@@ -836,7 +836,7 @@ function render() {
   document.getElementById('status-filters').classList.toggle('board-mode', state.view === 'board');
   document.querySelectorAll('#view-toggle button').forEach(b => b.classList.toggle('active', b.dataset.view === state.view));
   if (state.view === 'board') { renderBoard(); return; }
-  const filtered = state.records.filter(r => {
+  let filtered = state.records.filter(r => {
     const des = r.fields['DES'] || '';
     const status = r.fields['Status'] || '';
     return (!state.selectedDES || des === state.selectedDES)
@@ -846,6 +846,8 @@ function render() {
   // Base sort is always Priority, then Deadline — the user's chosen column
   // (Name by default) only breaks ties within that.
   filtered.sort(compareForList);
+  // A pack made by hand (⌘G) sits together at its first task's row.
+  filtered = gatherManualPacks(filtered, manualPacks);
 
   const container = document.getElementById('records-container');
   if (!filtered.length) {
@@ -906,7 +908,7 @@ function render() {
   let highlightedRow = null;
   // Packs (tasks from one parent on one day) read as one block: a stronger
   // line above and below, and a thin accent bar down the left edge.
-  const packs = packLayout(filtered);
+  const packs = packLayout(filtered, manualPacks);
   const multiSelected = state.selectedIds.size > 1;
   table.classList.toggle('multi-select', multiSelected);
   const colCount = 2 + cols.length + (showReady ? 1 : 0);
@@ -915,7 +917,7 @@ function render() {
     if (pack.size > 1 && pack.index === 0) {
       renderPackHeader(tbody, filtered.slice(i, i + pack.size), colCount);
     }
-    if (pack.size > 1 && collapsedPacks.has(packKey(rec))) return;
+    if (pack.size > 1 && collapsedPacks.has(packKey(rec, manualPacks))) return;
     const tr = tbody.insertRow();
     if (pack.size > 1) {
       tr.classList.add('in-pack');
@@ -1009,7 +1011,7 @@ function renderBoard() {
   const byStatus = new Map(statuses.map(s => [s, []]));
   recs.forEach(r => byStatus.get(r.fields['Status']).push(r));
   // Tasks of one pack sit together under a pack header, in each column.
-  const groupsByStatus = new Map(statuses.map(s => [s, groupIntoPacks(byStatus.get(s))]));
+  const groupsByStatus = new Map(statuses.map(s => [s, groupIntoPacks(byStatus.get(s), manualPacks)]));
   const ordered = statuses.flatMap(s => groupsByStatus.get(s).flatMap(g => g.records));
   const today = toISO(new Date());
 
@@ -1073,7 +1075,7 @@ function renderBoard() {
 // day, ready k/N) over its cards. Clicking the header selects the pack like the
 // table's pack header; dragging it moves the whole pack to another column.
 function boardPack(members, ordered, today) {
-  const key = packKey(members[0]);
+  const key = packKey(members[0], manualPacks);
   const collapsed = collapsedPacks.has(key);
   const ids = members.map(r => r.id);
   const allSelected = ids.every(id => state.selectedIds.has(id));
@@ -1107,6 +1109,7 @@ function boardPack(members, ordered, today) {
     sum.date && `${sum.date.slice(8, 10)}.${sum.date.slice(5, 7)}`,
   ].filter(Boolean).join(' · ');
   label.append(strong, meta);
+  if (isManualPackKey(key)) label.append(manualPackTag());
   label.title = `${sum.concept || 'Pack'} · ${meta.textContent} · ${members.length} tasks`;
   const count = document.createElement('span');
   count.className = 'board-pack-count';
@@ -1222,6 +1225,7 @@ function boardCard(rec, ordered, today) {
 async function moveToStatus(ids, status) {
   const tableInfo = state.tables[state.activeTable];
   if (!tableInfo) return;
+  if (status === 'To accept' && !(await confirmHoursBeforeToAccept(ids))) return;
   const recs = ids.map(id => state.records.find(r => r.id === id)).filter(r => r && r.fields['Status'] !== status);
   if (!recs.length) return;
   const before = recs.map(r => ({ id: r.id, status: r.fields['Status'] || null }));
@@ -1333,12 +1337,74 @@ state.view = (() => { try { return localStorage.getItem(VIEW_KEY) === 'board' ? 
 // Packs the user folded away (by packKey), for this session.
 const collapsedPacks = new Set();
 
+// Packs made or split by hand (⌘G / ⇧⌘G): record id → group id, or SOLO for a
+// task taken out of its automatic pack. Kept on this computer only (never
+// written to Airtable), like the other view choices.
+const MANUAL_PACKS_KEY = 'higgtable_manual_packs_v1';
+let manualPacks = (() => {
+  try { return JSON.parse(localStorage.getItem(MANUAL_PACKS_KEY)) || {}; } catch { return {}; }
+})();
+function setManualPacks(next) {
+  manualPacks = next;
+  try { localStorage.setItem(MANUAL_PACKS_KEY, JSON.stringify(manualPacks)); } catch { /* view choice only */ }
+  render();
+}
+
+function manualPackTag() {
+  const tag = document.createElement('span');
+  tag.className = 'pack-manual-tag';
+  tag.textContent = 'grouped by hand';
+  tag.title = 'Grouped with ⌘G on this computer. ⇧⌘G takes tasks out again.';
+  return tag;
+}
+
+// The selected tasks, in the order they are shown.
+function selectedInOrder() {
+  const shown = (state.visibleRecords || []).filter(r => state.selectedIds.has(r.id));
+  return shown.length ? shown : state.records.filter(r => state.selectedIds.has(r.id));
+}
+
+// ⌘G: the selected tasks become one pack.
+function groupSelectedTasks() {
+  const recs = selectedInOrder();
+  if (recs.length < 2) { toast('Select two or more tasks to group them (⌘G).'); return; }
+  const before = manualPacks;
+  const groupId = `${recs[0].id}-${Date.now().toString(36)}`;
+  setManualPacks(groupManually(manualPacks, recs.map(r => r.id), groupId));
+  log(`manual packs: grouped ${recs.length} task(s) as ${groupId}`);
+  toast(`Grouped ${recs.length} tasks into one pack`, { action: { label: 'Undo', run: () => setManualPacks(before) } });
+}
+
+// ⇧⌘G: the selected tasks leave their pack (hand-made or automatic).
+function ungroupSelectedTasks() {
+  const recs = selectedInOrder();
+  if (!recs.length) return;
+  const before = manualPacks;
+  // In an automatic pack = another task in this table shares its key.
+  const autoKeys = new Map();
+  state.records.forEach(r => { const k = packKey(r); if (k) autoKeys.set(k, (autoKeys.get(k) || 0) + 1); });
+  const byId = new Map(state.records.map(r => [r.id, r]));
+  const autoPacked = id => { const k = byId.has(id) ? packKey(byId.get(id)) : null; return !!k && autoKeys.get(k) > 1; };
+  const next = ungroupManually(manualPacks, recs.map(r => r.id), autoPacked);
+  if (JSON.stringify(next) === JSON.stringify(before)) { toast('The selected tasks are not in a pack.'); return; }
+  setManualPacks(next);
+  log(`manual packs: took ${recs.length} task(s) out of their pack`);
+  toast(`Took ${recs.length} task${recs.length === 1 ? '' : 's'} out of the pack`, { action: { label: 'Undo', run: () => setManualPacks(before) } });
+}
+
+// ⌘K "Restore automatic packs": forget the hand-made choices for the selection.
+function resetSelectedPacks() {
+  const before = manualPacks;
+  setManualPacks(resetManualPacks(manualPacks, selectedInOrder().map(r => r.id)));
+  toast('Packs restored to Old ID + Date', { action: { label: 'Undo', run: () => setManualPacks(before) } });
+}
+
 // A pack's header row: fold toggle, what the pack is (concept, parent,
 // languages, day, size) and, with the working directory indexed, how many of
 // its tasks are ready. Clicking it selects the whole pack (Cmd/Ctrl-click adds
 // it to the selection), so Finish or Autofill can run on the pack at once.
 function renderPackHeader(tbody, members, colCount) {
-  const key = packKey(members[0]);
+  const key = packKey(members[0], manualPacks);
   const collapsed = collapsedPacks.has(key);
   const ids = members.map(r => r.id);
   const allSelected = ids.every(id => state.selectedIds.has(id));
@@ -1374,6 +1440,7 @@ function renderPackHeader(tbody, members, colCount) {
   meta.className = 'pack-meta';
   meta.textContent = bits.join(' · ');
   label.append(meta);
+  if (isManualPackKey(key)) label.append(manualPackTag());
 
   td.append(toggle, label);
   if (taskFileIndex) {
@@ -1860,6 +1927,7 @@ async function markSelectedAs(status, { btnId, keepSelection = false }) {
   if (!tableInfo) return;
 
   const ids = [...state.selectedIds];
+  if (status === 'To accept' && !(await confirmHoursBeforeToAccept(ids))) return;
   const before = ids.map(id => ({ id, status: state.records.find(r => r.id === id)?.fields['Status'] || null }));
   const btn = document.getElementById(btnId);
   // An icon-only button keeps its icon while busy (dimmed by :disabled); a text
@@ -1897,6 +1965,96 @@ async function markSelectedAs(status, { btnId, keepSelection = false }) {
     if (btn) { btn.disabled = false; btn.innerHTML = original; }
     updateBulkActionsBar();
   }
+}
+
+// Hand-in check (owner, 22 Dec 2026): before tasks go to To accept, the ones
+// without Hours are listed with an Hours picker each. "Save Hours and mark"
+// writes the picked Hours first; "Mark without Hours" goes on as before;
+// Cancel stops. Resolves true to go on with the status change.
+let hoursCheckResolve = null;
+function confirmHoursBeforeToAccept(ids) {
+  const recs = tasksMissingHours(ids.map(id => state.records.find(r => r.id === id)));
+  if (!recs.length) return Promise.resolve(true);
+  if (hoursCheckResolve) hoursCheckResolve(false); // an older check still open
+  const choices = autofillHoursChoices();
+  const picks = new Map();
+  const fill = (sel, emptyLabel) => {
+    sel.innerHTML = '';
+    [['', emptyLabel], ...(choices || []).map(h => [h, h])].forEach(([value, label]) => {
+      const opt = document.createElement('option');
+      opt.value = value;
+      opt.textContent = label;
+      sel.append(opt);
+    });
+  };
+  const n = recs.length;
+  document.getElementById('hours-check-intro').textContent = `${n} of the ${ids.length} task${ids.length === 1 ? '' : 's'} going to To accept ha${n === 1 ? 's' : 've'} no Hours. Set them now, or hand in without.`;
+  const allRow = document.getElementById('hours-check-all-row');
+  allRow.classList.toggle('hidden', !choices || n < 2);
+  const all = document.getElementById('hours-check-all');
+  if (choices) fill(all, '—');
+  const list = document.getElementById('hours-check-list');
+  list.innerHTML = '';
+  const saveBtn = document.getElementById('hours-check-save-btn');
+  const updateSave = () => {
+    saveBtn.disabled = !picks.size;
+    saveBtn.textContent = picks.size && picks.size < n
+      ? `Save ${picks.size} and mark To accept`
+      : 'Save Hours and mark To accept';
+  };
+  recs.forEach(r => {
+    const row = document.createElement('div');
+    row.className = 'hours-check-row';
+    const name = document.createElement('span');
+    name.className = 'hours-check-name';
+    name.textContent = r.fields['Name'] || r.id;
+    name.title = name.textContent;
+    row.append(name);
+    if (choices) {
+      const sel = document.createElement('select');
+      sel.dataset.id = r.id;
+      fill(sel, '— not set —');
+      sel.onchange = () => { sel.value ? picks.set(r.id, sel.value) : picks.delete(r.id); updateSave(); };
+      row.append(sel);
+    }
+    list.append(row);
+  });
+  all.onchange = () => {
+    list.querySelectorAll('select').forEach(sel => { sel.value = all.value; sel.onchange(); });
+  };
+  saveBtn.classList.toggle('hidden', !choices);
+  updateSave();
+  const modal = document.getElementById('hours-check-modal');
+  modal.classList.remove('hidden');
+  log(`hours-check: ${n} task(s) without Hours before To accept`);
+  return new Promise(resolve => {
+    const finish = ok => {
+      if (hoursCheckResolve !== finish) return; // a newer check took over
+      hoursCheckResolve = null;
+      modal.classList.add('hidden');
+      resolve(ok);
+    };
+    hoursCheckResolve = finish;
+    document.getElementById('hours-check-cancel-btn').onclick = () => finish(false);
+    document.getElementById('hours-check-anyway-btn').onclick = () => { log('hours-check: handed in without Hours'); finish(true); };
+    saveBtn.onclick = async () => {
+      const tableInfo = state.tables[state.activeTable];
+      if (!tableInfo || !picks.size) return;
+      saveBtn.disabled = true;
+      saveBtn.textContent = 'Saving…';
+      try {
+        const results = await window.airtable.updateRecords(state.baseId, tableInfo.id,
+          [...picks].map(([id, hours]) => ({ id, fields: { Hours: hours } })));
+        const byId = new Map(results.map(r => [r.id, r]));
+        state.records.forEach(rec => { const u = byId.get(rec.id); if (u) rec.fields = u.fields; });
+        log(`hours-check: Hours set on ${results.length} task(s)`);
+        finish(true);
+      } catch (err) {
+        toastError(`Could not save Hours: ${err.message}\n\nNothing was handed in.`);
+        updateSave();
+      }
+    };
+  });
 }
 
 // Puts tasks back to the statuses they had (the Undo of a status change).
@@ -2088,7 +2246,40 @@ function renderDashboard() {
   const range = { from, to };
   renderPerformanceKpis(area, perf, range);
   renderLoadChart(area, perf, range);
+  renderProjectBreakdown(area, perf, range);
   renderPerformanceTables(area, perf, range);
+}
+
+// The rank cell of a designer ranking: a gold / silver / bronze badge for
+// places 1–3 (ties share a place, see rankPlaces), the number after that, and
+// "–" for a row without a place ("(unassigned)", or nothing in the period).
+function dashRankCell(tr, place) {
+  const td = tr.insertCell();
+  td.className = 'dash-rank';
+  const medal = medalFor(place);
+  if (!medal) { td.textContent = place == null ? '–' : place; return td; }
+  const badge = document.createElement('span');
+  badge.className = `dash-medal ${medal}`;
+  badge.textContent = place;
+  badge.title = `${['1st', '2nd', '3rd'][place - 1]} place`;
+  td.append(badge);
+  return td;
+}
+
+// A designer's name cell. The selected designer ("You:" / Settings → I am)
+// gets a highlighted row and a "You" tag, so they find themselves at a glance.
+function dashNameCell(tr, des) {
+  const td = tr.insertCell();
+  td.className = 'dash-name';
+  td.textContent = des;
+  if (state.selectedDES && des === state.selectedDES) {
+    tr.classList.add('dash-you');
+    const tag = document.createElement('span');
+    tag.className = 'dash-you-tag';
+    tag.textContent = 'You';
+    td.append(' ', tag);
+  }
+  return td;
 }
 
 // Done + To accept per designer, broken down by Type.
@@ -2110,10 +2301,11 @@ function renderDashboardTypeTable(area, rows, allTypes) {
   });
 
   const tbody = table.createTBody();
+  const places = rankPlaces(rows, r => r.total);
   rows.forEach((row, i) => {
     const tr = tbody.insertRow();
-    const tdRank = tr.insertCell(); tdRank.textContent = i + 1; tdRank.className = 'dash-rank';
-    const tdName = tr.insertCell(); tdName.textContent = row.des; tdName.className = 'dash-name';
+    dashRankCell(tr, places[i]);
+    dashNameCell(tr, row.des);
 
     const tdBar = tr.insertCell(); tdBar.className = 'dash-bar-cell';
     const track = document.createElement('div'); track.className = 'dash-bar-track';
@@ -2164,10 +2356,11 @@ function renderDashboardHoursTable(area, hoursRows, totalHours, avgHours) {
 
   const hoursTbody = hoursTable.createTBody();
   const maxHours = hoursRows.length ? hoursRows[0].totalHours : 0;
+  const hourPlaces = rankPlaces(hoursRows, r => r.totalHours);
   hoursRows.forEach((row, i) => {
     const tr = hoursTbody.insertRow();
-    const tdRank = tr.insertCell(); tdRank.textContent = i + 1; tdRank.className = 'dash-rank';
-    const tdName = tr.insertCell(); tdName.textContent = row.des; tdName.className = 'dash-name';
+    dashRankCell(tr, hourPlaces[i]);
+    dashNameCell(tr, row.des);
 
     const tdBar = tr.insertCell(); tdBar.className = 'dash-bar-cell';
     const track = document.createElement('div'); track.className = 'dash-bar-track';
@@ -2302,6 +2495,80 @@ function renderLoadChart(area, perf, range) {
   sec.append(grid);
 }
 
+// Tasks handed in per day × project (weeks / months on longer periods, like
+// the load chart above, and for its designer). A table, not a chart: ten or
+// more products would need as many colours in one stacked chart, and the owner
+// wants exact counts. A light tint scaled to the busiest cell shows the peaks;
+// the number is always written in the cell.
+const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+function renderProjectBreakdown(area, perf, range) {
+  const b = projectBreakdown(perf.tasks, range, { des: state.dashboardDes, today: toISO(new Date()) });
+  const unit = { day: 'Day', week: 'Week', month: 'Month' }[b.granularity];
+  const who = state.dashboardDes ? ` for ${state.dashboardDes}` : '';
+  const sec = dashSection(area, `By ${unit.toLowerCase()} and project`,
+    `Done + To accept by Date Done, per product (Project)${who}. Follows the designer picked in Load.`);
+  if (!b.total) {
+    const p = document.createElement('p');
+    p.className = 'dash-section-note';
+    p.textContent = 'Nothing handed in for this period.';
+    sec.append(p);
+    return;
+  }
+  const max = Math.max(...b.rows.flatMap(r => Object.values(r.counts)), 1);
+  const rowLabel = r => {
+    if (b.granularity === 'month') return monthLabel(r.start);
+    if (b.granularity === 'week') return `${shortDay(r.start)}–${shortDay(r.end)}`;
+    return `${WEEKDAYS[new Date(`${r.start}T12:00:00`).getDay()]} ${shortDay(r.start)}`;
+  };
+  const wrap = document.createElement('div');
+  wrap.className = 'dash-matrix-wrap';
+  const t = document.createElement('table');
+  t.className = 'dash-table dash-matrix';
+  const hr = t.createTHead().insertRow();
+  [unit, ...b.projects.map(p => p.name), 'Total'].forEach((label, i) => {
+    const th = document.createElement('th');
+    th.textContent = label;
+    if (i) th.className = 'num';
+    hr.append(th);
+  });
+  const body = t.createTBody();
+  b.rows.forEach(r => {
+    const tr = body.insertRow();
+    const day = new Date(`${r.start}T12:00:00`).getDay();
+    if (b.granularity === 'day' && (day === 0 || day === 6)) tr.className = 'weekend';
+    const th = tr.insertCell();
+    th.className = 'dash-name';
+    th.textContent = rowLabel(r);
+    b.projects.forEach(p => {
+      const n = r.counts[p.name] || 0;
+      const td = tr.insertCell();
+      td.className = `num${n ? '' : ' muted'}`;
+      td.textContent = n || '–';
+      if (n) {
+        td.style.background = `rgba(79, 214, 173, ${(0.06 + 0.34 * (n / max)).toFixed(3)})`;
+        td.title = `${rowLabel(r)} · ${p.name}: ${n} task${n === 1 ? '' : 's'}`;
+      }
+    });
+    const tot = tr.insertCell();
+    tot.className = `num dash-matrix-total${r.total ? '' : ' muted'}`;
+    tot.textContent = r.total || '–';
+  });
+  const totalRow = body.insertRow();
+  totalRow.className = 'total-row';
+  totalRow.insertCell().textContent = 'Total';
+  b.projects.forEach(p => {
+    const td = totalRow.insertCell();
+    td.className = 'num';
+    td.textContent = p.total;
+    td.title = `${Math.round((p.total / b.total) * 100)}% of ${b.total}`;
+  });
+  const all = totalRow.insertCell();
+  all.className = 'num';
+  all.textContent = b.total;
+  wrap.append(t);
+  sec.append(wrap);
+}
+
 // One single-series bar chart as inline SVG: rounded data ends on a zero
 // baseline, three recessive grid lines, thinned axis labels, a hover tooltip.
 function barChart(buckets, value, { title, axisLabel, tip, format, minMax, valueLabel = format }) {
@@ -2398,11 +2665,12 @@ function renderPerformanceTables(area, perf, range) {
     hr.append(th);
   });
   const body = t.createTBody();
+  const places = rankPlaces(rows, r => r.tasks);
   rows.forEach((r, i) => {
     const tr = body.insertRow();
     const cell = (text, cls) => { const td = tr.insertCell(); td.textContent = text; if (cls) td.className = cls; return td; };
-    cell(i + 1, 'dash-rank');
-    cell(r.des, 'dash-name');
+    dashRankCell(tr, places[i]);
+    dashNameCell(tr, r.des);
     cell(r.tasks || '–', `num${r.tasks ? '' : ' muted'}`);
     cell(fmtHours(r.hours), 'num');
     cell(fmtHours(r.avgHours), 'num');
@@ -2436,7 +2704,7 @@ function renderPerformanceTables(area, perf, range) {
     const body2 = t2.createTBody();
     h.rows.forEach(r => {
       const tr = body2.insertRow();
-      const td = tr.insertCell(); td.textContent = r.des; td.className = 'dash-name';
+      dashNameCell(tr, r.des);
       avgCell(tr, r.all);
       h.types.forEach(type => avgCell(tr, r.cells[type]));
     });
@@ -2469,7 +2737,7 @@ function renderMonthlyTrend(area, perf) {
   const addRow = (name, counts, hours, current, trend, three, cls) => {
     const tr = body.insertRow();
     if (cls) tr.className = cls;
-    const td = tr.insertCell(); td.textContent = name; td.className = 'dash-name';
+    if (cls) { const td = tr.insertCell(); td.textContent = name; td.className = 'dash-name'; } else dashNameCell(tr, name);
     counts.forEach((c, i) => {
       const cell = tr.insertCell();
       cell.className = `num${c ? '' : ' muted'}`;
@@ -3257,6 +3525,9 @@ const PALETTE_COMMANDS = [
   { label: 'Open task folder', icon: 'folder', when: hasTask, run: clickById('task-panel-folder-btn') },
   { label: 'Open all fields', icon: 'expand', when: hasTask, run: () => openRecordModal(state.selectedTask, state.activeTable) },
   { label: 'Clear selection', icon: 'close', when: hasSelection, run: clickById('bulk-clear-btn') },
+  { label: 'Group selected tasks into a pack', hint: '⌘G', icon: 'plus', when: () => state.selectedIds.size > 1, run: () => groupSelectedTasks() },
+  { label: 'Take selected tasks out of their pack', hint: '⇧⌘G', icon: 'minus', when: hasSelection, run: () => ungroupSelectedTasks() },
+  { label: 'Restore automatic packs for the selection', icon: 'undo', when: () => hasSelection() && selectedInOrder().some(r => manualPacks[r.id]), run: () => resetSelectedPacks() },
   { label: 'Table view', icon: 'table', run: () => document.querySelector('#view-toggle [data-view="table"]').click() },
   { label: 'Board view', icon: 'board', run: () => document.querySelector('#view-toggle [data-view="board"]').click() },
   ...TARGET_TABLES.map(t => ({ label: `Go to ${t.replace(' Creatives', '')}`, icon: 'table', run: () => document.querySelector(`.tab[data-table="${t}"]`)?.click() })),
@@ -3977,7 +4248,12 @@ async function openAutofillModal() {
       const previewPath = previewHit ? previewHit.path : null;
       const videoPath = videoHit ? videoHit.path : null;
 
-      const preview = previewPath ? { filename: previewFilename, path: previewPath, include: true } : null;
+      // A task that already has a Preview keeps it unless the line is ticked
+      // (then the new one replaces it, see confirmAutofill).
+      const hadPreview = !previewStartsTicked(rec.fields['Preview']);
+      const preview = previewPath
+        ? { filename: previewFilename, path: previewPath, include: !hadPreview, replaces: hadPreview }
+        : null;
 
       let timing = null;
       if (videoPath && timingChoices.length) {
@@ -3989,7 +4265,10 @@ async function openAutofillModal() {
         if (seconds != null && !choice) {
           log(`openAutofillModal: no Timing choice matched ${seconds.toFixed(2)}s for ${videoFilename} (choices: ${timingChoices.join(', ')})`);
         }
-        if (choice) timing = { filename: videoFilename, path: videoPath, seconds, choice, include: true };
+        if (choice) {
+          const change = timingChange(rec.fields['Timing'], choice);
+          timing = { filename: videoFilename, path: videoPath, seconds, choice, include: change.include, change: change.kind, current: rec.fields['Timing'] || '' };
+        }
       }
 
       return { rec, preview, timing };
@@ -4315,12 +4594,30 @@ async function renderAutofillApprovalList() {
   const figmaRow = document.getElementById('autofill-figma-row');
   const figmaInput = document.getElementById('autofill-figma-link');
   figmaRow.classList.toggle('hidden', statCount === 0);
+  const figmaReplace = document.getElementById('autofill-figma-replace');
+  figmaReplace.checked = false;
   if (statCount === 0) {
     figmaInput.value = '';
+    figmaReplace.parentElement.classList.add('hidden');
   } else {
-    document.getElementById('autofill-figma-note').textContent =
-      `optional — applied to ${statCount} Stat task${statCount === 1 ? '' : 's'}`;
+    const figmaField = resolveFieldName((state.tables[state.activeTable]?.fields || []).map(f => f.name), FIGMA_LINK_FIELD);
+    const withLink = figmaField
+      ? pendingAutofillCandidates.filter(c => isStatCandidate(c) && hasFieldValue(c.rec.fields[figmaField])).length : 0;
+    document.getElementById('autofill-figma-note').textContent = withLink
+      ? `optional — applied to ${statCount - withLink} Stat task${statCount - withLink === 1 ? '' : 's'} without a link; ${withLink} already ha${withLink === 1 ? 's' : 've'} one`
+      : `optional — applied to ${statCount} Stat task${statCount === 1 ? '' : 's'}`;
+    figmaReplace.parentElement.classList.toggle('hidden', !withLink);
   }
+
+  // Date Done is stamped once. The box re-stamps today on tasks that have one;
+  // it is offered only when some of them do.
+  const restamp = document.getElementById('autofill-restamp-date');
+  restamp.checked = false;
+  const dated = pendingAutofillCandidates.filter(c => hasFieldValue(c.rec.fields['Date Done']));
+  restamp.parentElement.classList.toggle('hidden', !dated.length);
+  document.getElementById('autofill-restamp-note').textContent = dated.length
+    ? `${dated.length} task${dated.length === 1 ? ' has' : 's have'} a Date Done already (${[...new Set(dated.map(c => c.rec.fields['Date Done']))].slice(0, 3).join(', ')}); it is kept unless this is ticked`
+    : '';
 
   // Time spent → "Hours". In every Creatives table it is a single select of
   // "HH:MM" choices (00:15 … 06:00), so the table's own choices are offered,
@@ -4381,12 +4678,29 @@ async function renderAutofillApprovalList() {
       return line;
     };
 
+    // A value the task already has is kept unless its line is ticked; the line
+    // says what is there now and what would replace it.
     if (c.preview) {
-      info.appendChild(buildLine(c.preview.include, 'Preview', c.preview.filename, v => { c.preview.include = v; }));
+      const text = c.preview.replaces ? `replace current with ${c.preview.filename}` : c.preview.filename;
+      const line = buildLine(c.preview.include, 'Preview', text, v => { c.preview.include = v; });
+      if (c.preview.replaces) line.classList.add('autofill-line-replace');
+      info.appendChild(line);
     }
 
     if (c.timing) {
-      info.appendChild(buildLine(c.timing.include, 'Timing', `${c.timing.choice} (${c.timing.seconds.toFixed(1)}s)`, v => { c.timing.include = v; }));
+      const found = `${c.timing.choice} (${c.timing.seconds.toFixed(1)}s)`;
+      if (c.timing.change === 'same') {
+        const line = document.createElement('div');
+        line.className = 'autofill-approval-line autofill-line-kept';
+        line.innerHTML = '<span class="autofill-approval-line-tag">Timing</span>';
+        line.append(`${c.timing.current} — already set`);
+        info.appendChild(line);
+      } else {
+        const text = c.timing.change === 'replace' ? `now ${c.timing.current} → ${found}` : found;
+        const line = buildLine(c.timing.include, 'Timing', text, v => { c.timing.include = v; });
+        if (c.timing.change === 'replace') line.classList.add('autofill-line-replace');
+        info.appendChild(line);
+      }
     }
 
     if (!hasMatch) {
@@ -4440,10 +4754,16 @@ function autofillHoursChoices() {
   return choices.length ? choices : null;
 }
 
-// "Set for all" overwrites every task's choice; a task can then be changed alone.
+// "Set for all" fills every task that has no Hours yet; a task that has Hours
+// keeps them unless its own select is changed.
 function applyAutofillHoursToAll(value) {
-  pendingAutofillCandidates.forEach(c => { c.hours = value; });
-  document.querySelectorAll('#autofill-approval-list .autofill-hours-select').forEach(sel => { sel.value = value; });
+  pendingAutofillCandidates.forEach((c, i) => {
+    const v = hoursForAll(c.rec.fields['Hours'], value);
+    if (v === null) return;
+    c.hours = v;
+    const sel = document.querySelector(`#autofill-approval-list .autofill-hours-select[data-idx="${i}"]`);
+    if (sel) sel.value = v;
+  });
 }
 
 function closeAutofillModal() {
@@ -4464,7 +4784,6 @@ async function confirmAutofill() {
   const toSetHours = pendingAutofillCandidates.filter(c => c.hours);
 
   const figmaLink = (document.getElementById('autofill-figma-link').value || '').trim();
-  const statCandidates = figmaLink ? pendingAutofillCandidates.filter(isStatCandidate) : [];
 
   // Resolve the field against the table's real schema rather than assuming the
   // name, so a differently-spelled column fails loudly instead of silently
@@ -4477,6 +4796,12 @@ async function confirmAutofill() {
     toastError(`This table has no "${FIGMA_LINK_FIELD}" field, so the link cannot be saved.\n\nNothing was written.`);
     return;
   }
+  // Stat tasks that already have a Figma/Canvas link keep it unless "replace" is ticked.
+  const replaceFigma = document.getElementById('autofill-figma-replace').checked;
+  const statCandidates = figmaLink
+    ? pendingAutofillCandidates.filter(c => isStatCandidate(c) && (replaceFigma || !hasFieldValue(c.rec.fields[figmaField])))
+    : [];
+  const restampDateDone = document.getElementById('autofill-restamp-date').checked;
 
   const linkPairs = pendingLinkPairs.filter(p => p.include && p.link);
   const creativeField = linkPairs.length ? creativeLinkFieldName() : null;
@@ -4497,10 +4822,17 @@ async function confirmAutofill() {
   try {
     // Attachments go one at a time — the upload endpoint takes a single file.
     const uploadedOk = [];
+    const replacedPreviews = new Map(); // record id → the attachments to keep
     for (const c of toUpload) {
       try {
+        const before = c.rec.fields['Preview'] || [];
         const result = await window.airtable.uploadAttachment(state.baseId, c.rec.id, 'Preview', c.preview.path);
         c.rec.fields['Preview'] = uploadedAttachments(result, 'Preview');
+        // Upload adds; a ticked "replaces the current preview" keeps only the new one.
+        if (before.length) {
+          const keep = attachmentsAfterReplace(before, c.rec.fields['Preview']);
+          if (keep) replacedPreviews.set(c.rec.id, keep);
+        }
         uploaded++;
         uploadedOk.push(c);
         log(`confirmAutofill: uploaded ${c.preview.path} to ${c.rec.fields['Name']}`);
@@ -4521,14 +4853,25 @@ async function confirmAutofill() {
       Object.assign(entry.fields, fields);
       pending.set(c.rec.id, entry);
     };
+    uploadedOk.forEach(c => { if (replacedPreviews.has(c.rec.id)) addFields(c, { Preview: replacedPreviews.get(c.rec.id) }); });
     toSetTiming.forEach(c => addFields(c, { Timing: c.timing.choice }));
     toSetHours.forEach(c => addFields(c, { Hours: c.hours }));
     statCandidates.forEach(c => addFields(c, { [figmaField]: figmaLink }));
     linkPairs.forEach(p => addFields(p.task.candidate, { [creativeField]: p.link }));
+    // Date Done keeps the first date a task got: a re-run (say, to add Hours)
+    // does not move it to another day, unless the dialog's box says so.
+    const touched = new Map();
     [...uploadedOk, ...toSetTiming, ...toSetHours, ...statCandidates, ...linkPairs.map(p => p.task.candidate)]
-      .forEach(c => addFields(c, { 'Date Done': today }));
+      .forEach(c => touched.set(c.rec.id, c));
+    let datesKept = 0;
+    touched.forEach(c => {
+      const date = dateDoneToWrite(c.rec.fields['Date Done'], today, { restamp: restampDateDone });
+      if (date) addFields(c, { 'Date Done': date });
+      else datesKept++;
+    });
 
-    let writtenIds = [];
+    // Tasks that only got a preview (their Date Done kept) still count as written.
+    let writtenIds = pending.size ? [] : [...touched.keys()];
     if (pending.size && tableInfo) {
       const entries = [...pending.values()];
       try {
@@ -4545,8 +4888,8 @@ async function confirmAutofill() {
         linked = statCandidates.length;
         creativeLinked = linkPairs.length;
         hoursSet = toSetHours.length;
-        dated = entries.length;
-        writtenIds = entries.map(e => e.c.rec.id);
+        dated = entries.filter(e => 'Date Done' in e.fields).length;
+        writtenIds = [...touched.keys()];
         log(`confirmAutofill: updated ${results.length} record(s) — Timing ${timed}, Hours ${hoursSet}, ${FIGMA_LINK_FIELD} ${linked}, ${CREATIVE_LINK_FIELD} ${creativeLinked}, Date Done ${dated}`);
       } catch (err) {
         log(`confirmAutofill: batched update FAILED — ${err.message}`);
@@ -4564,6 +4907,7 @@ async function confirmAutofill() {
       linked ? `${FIGMA_LINK_FIELD} set: ${linked}` : null,
       creativeLinked ? `${CREATIVE_LINK_FIELD} set: ${creativeLinked}` : null,
       `Date Done set: ${dated}`,
+      datesKept ? `Date Done kept (already set): ${datesKept}` : null,
     ].filter(Boolean);
     showAutofillDone(lines, writtenIds);
     renderTaskPanel();
@@ -5235,6 +5579,7 @@ document.getElementById('des-select').addEventListener('change', e => {
   state.selectedDES ? localStorage.setItem('higgtable_des', state.selectedDES)
                      : localStorage.removeItem('higgtable_des');
   render();
+  maybeRefreshDashboard(); // the dashboard marks the selected designer's rows
   checkDeadlineAlerts();
 });
 
@@ -5320,6 +5665,17 @@ document.addEventListener('keydown', e => {
   if (!state.selectedIds.size) return;
   e.preventDefault();
   copySelectedTasks(e.shiftKey ? 'brief' : 'name');
+});
+// ⌘G / Ctrl+G groups the selected tasks into one pack, ⇧⌘G / Ctrl+Shift+G
+// takes them out of their pack. e.code, so any keyboard layout works.
+document.addEventListener('keydown', e => {
+  if (e.code !== 'KeyG' || !(e.metaKey || e.ctrlKey) || e.altKey) return;
+  if (e.target instanceof Element && e.target.closest('input, textarea, select, [contenteditable="true"]')) return;
+  if (document.getElementById('records-container').classList.contains('hidden')) return;
+  if ([...document.querySelectorAll('.modal-overlay')].some(m => !m.classList.contains('hidden'))) return;
+  if (!state.selectedIds.size) return;
+  e.preventDefault();
+  e.shiftKey ? ungroupSelectedTasks() : groupSelectedTasks();
 });
 // Links in the panel's brief open in the system browser, like the task window.
 document.getElementById('task-panel-brief').addEventListener('click', e => {
@@ -5674,7 +6030,9 @@ document.getElementById('field-settings-modal').addEventListener('click', e => {
 });
 document.addEventListener('keydown', e => {
   if (e.key !== 'Escape') return;
-  if (!document.getElementById('resize-modal').classList.contains('hidden')) {
+  if (!document.getElementById('hours-check-modal').classList.contains('hidden')) {
+    document.getElementById('hours-check-cancel-btn').click();
+  } else if (!document.getElementById('resize-modal').classList.contains('hidden')) {
     closeResizeModal();
   } else if (!document.getElementById('field-settings-modal').classList.contains('hidden')) {
     closeFieldSettings();

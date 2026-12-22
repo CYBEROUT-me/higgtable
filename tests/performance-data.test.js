@@ -2,6 +2,7 @@
 const {
   dashboardRange, collectPerformance, loadSeries, pickGranularity, performanceKpis,
   designerStats, hoursByType, trendOf, monthlyTrend, pctChange, addMonths, mondayOf,
+  projectBreakdown, projectOf,
 } = require('../renderer/performance-data');
 const { parseHoursValue } = require('../renderer/dashboard-data');
 
@@ -28,7 +29,7 @@ describe('ranges', () => {
 
 test('collectPerformance keeps handed-in tasks with a Date Done and counts Rework', () => {
   const recs = [
-    { fields: { DES: 'Ann', Status: 'Done', 'Date Done': '2026-11-02', Hours: '01:30', Type: 'NEW' } },
+    { fields: { DES: 'Ann', Status: 'Done', 'Date Done': '2026-11-02', Hours: '01:30', Type: 'NEW', Project: 'OL' } },
     { fields: { DES: 'Ann', Status: 'To accept', 'Date Done': '2026-11-03' } },
     { fields: { DES: 'Ann', Status: 'Done' } },
     { fields: { DES: 'Ann', Status: 'Rework' } },
@@ -37,8 +38,8 @@ test('collectPerformance keeps handed-in tasks with a Date Done and counts Rewor
   ];
   const { tasks, reworkByDes } = collectPerformance([recs, null], parseHoursValue);
   expect(tasks).toEqual([
-    { des: 'Ann', type: 'NEW', date: '2026-11-02', hours: 1.5 },
-    { des: 'Ann', type: '(unspecified)', date: '2026-11-03', hours: undefined },
+    { des: 'Ann', type: 'NEW', project: 'OL', date: '2026-11-02', hours: 1.5 },
+    { des: 'Ann', type: '(unspecified)', project: '(no project)', date: '2026-11-03', hours: undefined },
   ]);
   expect(reworkByDes).toEqual({ Ann: 1, '(unassigned)': 1 });
 });
@@ -68,6 +69,38 @@ describe('loadSeries', () => {
   });
   test('nothing to show', () => {
     expect(loadSeries([], { from: null, to: null }).buckets).toEqual([]);
+  });
+});
+
+describe('projectBreakdown', () => {
+  const P = (des, date, project) => ({ des, date, project, hours: undefined, type: 'VAR' });
+  const tasks = [
+    P('Ann', '2026-11-02', 'OL'), P('Ann', '2026-11-02', 'LO'), P('Bo', '2026-11-02', 'OL'),
+    P('Bo', '2026-11-04', 'PL'), P('Bo', '2026-11-04', 'OL'), P('Ann', '2026-12-01', 'OL'),
+  ];
+  test('counts per day and project, busiest project first, empty days included', () => {
+    const b = projectBreakdown(tasks, { from: '2026-11-01', to: '2026-11-30' });
+    expect(b.granularity).toBe('day');
+    expect(b.rows).toHaveLength(30);
+    expect(b.projects).toEqual([{ name: 'OL', total: 3 }, { name: 'LO', total: 1 }, { name: 'PL', total: 1 }]);
+    expect(b.rows[1]).toEqual({ start: '2026-11-02', end: '2026-11-02', counts: { OL: 2, LO: 1 }, total: 3 });
+    expect(b.rows[0]).toEqual({ start: '2026-11-01', end: '2026-11-01', counts: {}, total: 0 });
+    expect(b.total).toBe(5);
+  });
+  test('one designer, stops at today, weeks on a longer range', () => {
+    const one = projectBreakdown(tasks, { from: '2026-11-01', to: '2026-11-30' }, { des: 'Bo', today: '2026-11-03' });
+    expect(one.rows).toHaveLength(3);
+    expect(one.total).toBe(1);
+    const q = projectBreakdown(tasks, { from: '2026-10-01', to: '2026-12-31' });
+    expect(q.granularity).toBe('week');
+    expect(q.rows.find(r => r.start === '2026-11-02').counts).toEqual({ OL: 3, LO: 1, PL: 1 });
+  });
+  test('nothing to show', () => {
+    expect(projectBreakdown([], { from: null, to: null })).toEqual({ granularity: 'day', projects: [], rows: [], total: 0 });
+  });
+  test('projectOf names a missing Project and joins a multi-select', () => {
+    expect([projectOf(undefined), projectOf(' '), projectOf('OL'), projectOf(['OL', 'LO'])])
+      .toEqual(['(no project)', '(no project)', 'OL', 'OL, LO']);
   });
 });
 

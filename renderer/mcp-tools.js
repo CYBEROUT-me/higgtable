@@ -190,6 +190,10 @@ function linkFields(source) {
     creative: resolveFieldName(names, 'Creative Link'),
     figma: resolveFieldName(names, 'Figma/Canvas link') || names.find(n => /^fig/i.test(n) && /link/i.test(n)) || null,
     ref: resolveFieldName(names, 'REF'),
+    // Moderation fields exist only in some tables (PLM Creatives in Dec 2026),
+    // so they are looked up per table and simply left out where missing.
+    moderationStatus: resolveFieldName(names, 'Moderation Status'),
+    moderationComment: resolveFieldName(names, 'Moderation Comment'),
   };
 }
 
@@ -220,13 +224,16 @@ function taskDetails(t, ctx) {
     ['Creative Link', links.creative && httpLink(f[links.creative])],
     ['Figma', links.figma && httpLink(f[links.figma])],
     ['REF', links.ref && httpLink(f[links.ref])],
+    ['Moderation', links.moderationStatus && cleanText(f[links.moderationStatus])],
   ].filter(([, v]) => v !== undefined && v !== null && String(v).trim() !== '');
   const brief = briefFromDescription(f.Description);
+  const moderationComment = links.moderationComment ? cleanText(f[links.moderationComment]) : '';
   return [
     t.name,
     ...rows.map(([k, v]) => `${k}: ${v}`),
     '',
     `Brief:\n${brief || '(no brief)'}`,
+    ...(moderationComment ? ['', `Moderation Comment:\n${moderationComment}`] : []),
     '',
     freshnessText(sources, now),
   ].join('\n');
@@ -558,7 +565,7 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'get_task',
-    description: `${TOOL_PREAMBLE} One task in full: the brief, links (Creative Link, Figma, REF) and fields (status, designer, deadline, type, format, hours…).`,
+    description: `${TOOL_PREAMBLE} One task in full: the brief, links (Creative Link, Figma, REF), fields (status, designer, deadline, type, format, hours…) and, where the table has them, the moderation status and Moderation Comment.`,
     inputSchema: {
       type: 'object',
       properties: {

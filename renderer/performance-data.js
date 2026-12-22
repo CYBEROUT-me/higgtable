@@ -67,6 +67,13 @@ function inRange(date, range) {
   return (!range.from || date >= range.from) && (!range.to || date <= range.to);
 }
 
+// The product a task belongs to (the Project single select: OL, LO, PL…).
+const NO_PROJECT = '(no project)';
+function projectOf(value) {
+  const v = Array.isArray(value) ? value.join(', ') : String(value == null ? '' : value);
+  return v.trim() || NO_PROJECT;
+}
+
 // From every table's records: the tasks handed in (Done / To accept with a
 // Date Done), and how many tasks each designer has in Rework right now.
 // `parseHours` turns the Hours field into decimal hours (undefined if empty).
@@ -82,6 +89,7 @@ function collectPerformance(recordLists, parseHours) {
     tasks.push({
       des,
       type: f['Type'] || '(unspecified)',
+      project: projectOf(f['Project']),
       date: String(f['Date Done']).slice(0, 10),
       hours: parseHours(f['Hours']),
     });
@@ -126,11 +134,25 @@ function nextBucket(start, granularity) {
 // at most `today`). `des` narrows it to one designer.
 function loadSeries(tasks, range, { des = '', today } = {}) {
   const list = tasks.filter(t => (!des || t.des === des) && inRange(t.date, range));
+  const { granularity, buckets, bucketOf } = emptyBuckets(list, range, today, () => ({ tasks: 0, hours: 0 }));
+  list.forEach(t => {
+    const b = bucketOf(t.date);
+    if (!b) return;
+    b.tasks++;
+    b.hours += t.hours || 0;
+  });
+  return { granularity, buckets };
+}
+
+// The day / week / month buckets of a range, empty ones included, each made
+// with `fields()`. An open range spans the tasks' own first and last day, and
+// ends at `today` at the latest.
+function emptyBuckets(list, range, today, fields) {
   let from = range && range.from;
   let to = range && range.to;
   if (!from || !to) {
     const dates = list.map(t => t.date).sort();
-    if (!dates.length) return { granularity: 'day', buckets: [] };
+    if (!dates.length) return { granularity: 'day', buckets: [], bucketOf: () => null };
     from = from || dates[0];
     to = to || dates[dates.length - 1];
   }
@@ -139,17 +161,34 @@ function loadSeries(tasks, range, { des = '', today } = {}) {
   const buckets = [];
   const index = new Map();
   for (let start = bucketStart(from, granularity); start <= to; start = nextBucket(start, granularity)) {
-    const b = { start, end: addDays(nextBucket(start, granularity), -1), tasks: 0, hours: 0 };
+    const b = { start, end: addDays(nextBucket(start, granularity), -1), ...fields() };
     index.set(start, b);
     buckets.push(b);
   }
+  return { granularity, buckets, bucketOf: date => index.get(bucketStart(date, granularity)) || null };
+}
+
+// Tasks handed in per day (week / month on longer periods, as loadSeries) and
+// per product, for the Detailed dashboard's day × project table. Projects
+// come busiest first; `des` narrows it to one designer.
+function projectBreakdown(tasks, range, { des = '', today } = {}) {
+  const list = tasks.filter(t => (!des || t.des === des) && inRange(t.date, range));
+  const { granularity, buckets, bucketOf } = emptyBuckets(list, range, today, () => ({ counts: {}, total: 0 }));
+  const totals = {};
+  let total = 0;
   list.forEach(t => {
-    const b = index.get(bucketStart(t.date, granularity));
+    const b = bucketOf(t.date);
     if (!b) return;
-    b.tasks++;
-    b.hours += t.hours || 0;
+    const p = t.project || NO_PROJECT;
+    b.counts[p] = (b.counts[p] || 0) + 1;
+    b.total++;
+    totals[p] = (totals[p] || 0) + 1;
+    total++;
   });
-  return { granularity, buckets };
+  const projects = Object.entries(totals)
+    .map(([name, n]) => ({ name, total: n }))
+    .sort((a, b) => b.total - a.total || a.name.localeCompare(b.name));
+  return { granularity, projects, rows: buckets, total };
 }
 
 // Headline numbers for the period.
@@ -266,5 +305,6 @@ if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     dashboardRange, collectPerformance, loadSeries, pickGranularity, performanceKpis,
     designerStats, hoursByType, trendOf, monthlyTrend, pctChange, addMonths, mondayOf,
+    projectBreakdown, projectOf, NO_PROJECT,
   };
 }

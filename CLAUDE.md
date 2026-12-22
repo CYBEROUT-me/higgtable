@@ -148,7 +148,8 @@ right after drive-links) and add
   `higgtable_hidden_fields`, `higgtable_seen_ids_v1`,
   `higgtable_notifications_v1`, `higgtable_notify_muted`,
   `higgtable_deadline_alerts_v1` (deadline alerts already raised),
-  `higgtable_view` (`table` | `board`), `higgtable_panel_width`.
+  `higgtable_view` (`table` | `board`), `higgtable_panel_width`,
+  `higgtable_manual_packs_v1` (packs made or split by hand, see Packs).
 
 ## Airtable
 
@@ -225,7 +226,13 @@ right after drive-links) and add
   and inactive at the same size** (class `inactive`), so rows never jump. Don't
   name it `empty`, which collides with the `.empty` utility class. The owner
   rejected both a shrunken bar and empty space. The Mark buttons do **not**
-  touch Date Done. Mark as In Work keeps the selection (usually more work on
+  touch Date Done. **Hand-in check**: every way to To accept (Mark as To
+  Accept, board drag, ⌘K Set status, Autofill's result, Finish) goes through
+  `markSelectedAs` or `moveToStatus`, which first call
+  `confirmHoursBeforeToAccept`: tasks without Hours (`tasksMissingHours`) are
+  listed in `#hours-check-modal` with an Hours picker each (and Set for all);
+  "Save Hours and mark To accept" writes them first, "Mark without Hours" goes
+  on anyway (the owner chose ask-but-allow over strict), Cancel/Esc stops. Mark as In Work keeps the selection (usually more work on
   the same tasks follows); To Accept clears it. Both offer Undo in a toast.
 - **Repeat renders**: After Effects writes `<base>_9x16_1.mp4` when the master
   exists. `index-task-files` indexes those (with mtime); `readiness-data.js`
@@ -238,6 +245,15 @@ right after drive-links) and add
   localised into several languages. A pack gets a header row
   (`renderPackHeader`: concept, parent, languages, day, size, "ready k/N");
   clicking it selects the whole pack, the arrow folds it (session only).
+  **By hand** (`groupManually` / `ungroupManually` / `resetManualPacks`): ⌘G /
+  Ctrl+G groups the selected tasks into one pack, ⇧⌘G takes them out of theirs
+  (a task in an automatic pack becomes a task on its own, marked `SOLO`); ⌘K
+  "Restore automatic packs" forgets the choice. Kept as record id → group id in
+  `higgtable_manual_packs_v1`, on this computer only, never in Airtable (a
+  decision of this session; the owner can ask for shared packs). The table pulls
+  a hand-made pack together at its first task's row (`gatherManualPacks`); the
+  board groups it like any pack; its header says "grouped by hand". Undo in
+  the toast.
 - **Preview links expire**: Airtable signs attachment links for 2–4 hours
   (`.../v3/u/N/N/<expiry ms>/...`), but records stay in the disk cache and
   through incremental syncs much longer. `previewElement` never shows a broken
@@ -263,7 +279,9 @@ right after drive-links) and add
   name + brief.
 - **Toasts** (`toast`, `toastError`, `#toast-stack`): replace `alert()`
   everywhere. Info fades, errors stay until closed; optional action button.
-- **Icons** (`icons.js`): one 16×16, 1.5 px stroke line set. Static buttons
+- **Icons** (`icons.js`): one 16×16, 1.5 px stroke line set. `settings` is an
+  eight-tooth cog (it was a sun-like ray icon until 1.10.2); the header's
+  Settings button inlines the same paths. Static buttons
   get theirs from `data-icon="name"` (`applyIcons` at startup); JS-built
   buttons use `iconSvg(name)`. A button that flashes "copied" must go through
   `flashCopied`, which restores its markup, never `textContent`.
@@ -316,8 +334,17 @@ right after drive-links) and add
     (anchor, target, then the range between: `reorderFromDriveSelection`).
   - Each task is shown with a checkbox in a review list, and **nothing is
     written before Apply**. Previews upload one by one. Everything else goes
-    out as one batched PATCH per record, and `Date Done` = today is stamped
-    on every record actually written.
+    out as one batched PATCH per record.
+  - **Running it again** on a filled task (owner, 22 Dec 2026; rules in
+    autofill-data.js): what the task has is kept unless ticked. A found
+    Preview starts unticked when the task has one and, ticked, *replaces* it
+    (Airtable's upload appends, so the field is then PATCHed to only the new
+    attachment, `attachmentsAfterReplace`); Timing equal → "already set",
+    different → "now 30s → 45s" unticked; the Figma link goes only to Stat tasks
+    without one unless "Replace existing links too"; Hours "set for all" fills
+    only tasks without Hours. **Date Done is stamped once**: only on a task
+    without one (`dateDoneToWrite`), unless "Set Date Done to today on tasks
+    that already have one" is ticked.
   - The modal is capped at 88vh and laid out as a flex column so Apply stays
     reachable.
 - **Resize** (action bar → `openResizeModal`; logic in `resize-plan.js`, engine
@@ -371,10 +398,19 @@ right after drive-links) and add
   `performance-data.js`): period presets (week … quarter, previous quarter) and
   two views (`#dashboard-view-toggle`, `higgtable_dash_view`). **Compact** (the
   default, as before): Done + To accept per designer by Type, then hours per
-  designer. **Detailed**: the same first table (the owner wants it first),
+  designer. In every ranking (`rankPlaces`, dashboard-data.js) places 1–3 get a
+  gold / silver / bronze badge (`medalFor`); ties share a place (10, 8, 8, 5 →
+  1, 2, 2, 4); "(unassigned)" and empty rows get no place. The selected
+  designer's row ("You:" / I am) is tinted with a "You" tag in every designer
+  table of both views (`dashNameCell`). **Detailed**: the same first table (the owner wants it first),
   headline tiles, a load chart (tasks and hours per day / week / month, two
   single-series SVG bar charts with the value inside each bar, never one chart
-  with two scales) with a designer picker, the last six full months per
+  with two scales) with a designer picker, then **By day and project**
+  (`projectBreakdown`, performance-data.js): a day × Project table of tasks
+  handed in (weeks / months on longer periods, follows the Load designer
+  picker), numbers in every cell with a light tint scaled to the busiest cell,
+  totals per day and per product. A table, not a chart: ~11 products would need
+  11 colours in one stacked chart. Then the last six full months per
   designer (last 3 vs the 3 before, fitted trend, ±5 %/month = steady),
   designers in the period with Rework now, hours per task by Type. A
   period-vs-previous-period comparison was tried and dropped: week against
@@ -430,7 +466,9 @@ right after drive-links) and add
   app closed, needs no network and never sees the Airtable token (of
   settings.json it reads only `selectedDesigner`). Tools, all read-only:
   `find_tasks` (names, then "Brief mentions it"), `get_task` (fields, links,
-  cleaned brief), `my_tasks` (Rework / Ready for Design / In work of "I am",
+  cleaned brief, and where the table has them `Moderation Status` and the
+  `Moderation Comment` after the brief; in Dec 2026 only PLM Creatives has the
+  moderation fields, resolved per table with `resolveFieldName`), `my_tasks` (Rework / Ready for Design / In work of "I am",
   soonest deadline first), `workload` (as the Workload tab). Every answer ends
   with "From HiggTable · VCP synced …" and warns about tables older than 24 h.
   The cache payload carries `tableName`; an incremental sync that finds nothing

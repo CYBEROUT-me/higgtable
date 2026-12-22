@@ -63,8 +63,8 @@
         </button>
         <button id="settings-btn" title="Settings">
           <svg class="icon-svg" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <circle cx="8" cy="8" r="2.2"/>
-            <path d="M8 1.8v2M8 12.2v2M14.2 8h-2M3.8 8h-2M12.4 3.6l-1.4 1.4M4.9 11.1l-1.4 1.4M12.4 12.4l-1.4-1.4M4.9 4.9L3.5 3.5"/>
+            <path d="M7.01 3.41L7.16 1.76h1.68l.15 1.65 1.56.64 1.27-1.06 1.19 1.19-1.06 1.27.64 1.56 1.65.15v1.68l-1.65.15-.64 1.56 1.06 1.27-1.19 1.19-1.27-1.06-1.56.64-.15 1.65H7.16l-.15-1.65-1.56-.64-1.27 1.06-1.19-1.19 1.06-1.27-.64-1.56-1.65-.15V7.16l1.65-.15.64-1.56-1.06-1.27 1.19-1.19 1.27 1.06z"/>
+            <circle cx="8" cy="8" r="2"/>
           </svg>
         </button>
       </div>
@@ -359,6 +359,7 @@
         <label for="autofill-figma-link">Figma/Canvas link</label>
         <input type="text" id="autofill-figma-link" placeholder="https://www.figma.com/...">
         <span id="autofill-figma-note"></span>
+        <label id="autofill-figma-replace-label" class="hidden"><input type="checkbox" id="autofill-figma-replace"> Replace existing links too</label>
       </div>
       <div id="autofill-links-row">
         <div id="autofill-links-head">
@@ -380,12 +381,33 @@
       <div id="autofill-hours-row" class="hidden">
         <label for="autofill-hours-all">Time spent (Hours)</label>
         <select id="autofill-hours-all"></select>
-        <span id="autofill-hours-note">sets every task; change one below to override it</span>
+        <span id="autofill-hours-note">fills every task without Hours; change one below to replace its own</span>
+      </div>
+      <div id="autofill-restamp-row">
+        <label class="hidden"><input type="checkbox" id="autofill-restamp-date"> Set Date Done to today on tasks that already have one</label>
+        <span id="autofill-restamp-note"></span>
       </div>
       <div id="autofill-approval-list"></div>
       <div class="modal-actions">
         <button id="autofill-approval-confirm-btn" class="primary">Apply Selected</button>
         <button id="autofill-approval-cancel-btn">Cancel</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="hours-check-modal" class="modal-overlay hidden">
+    <div class="modal-box hours-check-box" role="dialog" aria-labelledby="hours-check-title">
+      <h2 id="hours-check-title">Hours not set</h2>
+      <p id="hours-check-intro"></p>
+      <div id="hours-check-all-row">
+        <label for="hours-check-all">Set for all</label>
+        <select id="hours-check-all"></select>
+      </div>
+      <div id="hours-check-list"></div>
+      <div class="modal-actions">
+        <button id="hours-check-save-btn" class="primary">Save Hours and mark To accept</button>
+        <button id="hours-check-anyway-btn">Mark without Hours</button>
+        <button id="hours-check-cancel-btn">Cancel</button>
       </div>
     </div>
   </div>

@@ -1,6 +1,8 @@
 const {
   RATIOS, PREVIEW_RATIO_ORDER, VIDEO_RATIO_ORDER, PREVIEW_EXTS, VIDEO_EXTS,
   buildWantedFilenames, pickByRatioPreference,
+  hasFieldValue, dateDoneToWrite, timingChange, previewStartsTicked, attachmentsAfterReplace, hoursForAll,
+  tasksMissingHours,
 } = require('../renderer/autofill-data');
 
 test('buildWantedFilenames covers every ratio for every extension', () => {
@@ -86,4 +88,39 @@ test('preview prefers a square image, video prefers vertical', () => {
     expect(PREVIEW_RATIO_ORDER).toContain(r);
     expect(VIDEO_RATIO_ORDER).toContain(r);
   });
+});
+
+describe('running Autofill again on a filled task', () => {
+  test('Date Done keeps the first date unless re-stamping is ticked', () => {
+    expect(dateDoneToWrite(undefined, '2026-12-22')).toBe('2026-12-22');
+    expect(dateDoneToWrite('', '2026-12-22')).toBe('2026-12-22');
+    expect(dateDoneToWrite('2026-12-10', '2026-12-22')).toBeNull();
+    expect(dateDoneToWrite('2026-12-10', '2026-12-22', { restamp: true })).toBe('2026-12-22');
+  });
+  test('Timing: new is ticked, the same is skipped, a different one waits for a tick', () => {
+    expect(timingChange(undefined, '30s')).toEqual({ kind: 'new', include: true });
+    expect(timingChange('30s', '30s')).toEqual({ kind: 'same', include: false });
+    expect(timingChange('30s', '45s')).toEqual({ kind: 'replace', include: false });
+  });
+  test('a preview is ticked only when the task has none', () => {
+    expect(previewStartsTicked(undefined)).toBe(true);
+    expect(previewStartsTicked([])).toBe(true);
+    expect(previewStartsTicked([{ id: 'att1' }])).toBe(false);
+  });
+  test('replacing a preview keeps only what the upload added', () => {
+    expect(attachmentsAfterReplace([{ id: 'att1' }], [{ id: 'att1' }, { id: 'att2' }])).toEqual([{ id: 'att2' }]);
+    expect(attachmentsAfterReplace([{ id: 'att1' }], [{ id: 'att1' }])).toBeNull();
+    expect(attachmentsAfterReplace(undefined, [{ id: 'att2' }])).toEqual([{ id: 'att2' }]);
+  });
+  test('"Set for all" Hours fills only tasks without Hours', () => {
+    expect(hoursForAll(undefined, '01:30')).toBe('01:30');
+    expect(hoursForAll('00:45', '01:30')).toBeNull();
+    expect([hasFieldValue(' '), hasFieldValue(0), hasFieldValue(['x'])]).toEqual([false, true, true]);
+  });
+});
+
+test('tasksMissingHours lists tasks going to To accept without Hours', () => {
+  const r = (id, fields) => ({ id, fields });
+  const list = [r('a', { Status: 'In work' }), r('b', { Status: 'In work', Hours: '01:00' }), r('c', { Status: 'To accept' }), null, r('d', { Status: 'Rework', Hours: '' })];
+  expect(tasksMissingHours(list).map(x => x.id)).toEqual(['a', 'd']);
 });

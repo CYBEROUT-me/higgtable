@@ -174,6 +174,14 @@ table.dash-table td { padding: var(--space-3) var(--space-4); border-bottom: 1px
 table.dash-table tr.total-row td { border-top: 1px solid var(--border-strong); background: var(--bg-surface-2); color: var(--text-secondary); font-weight: bold; }
 .dash-rank { color: var(--text-muted); width: 24px; }
 .dash-name { color: var(--text-primary); font-weight: bold; }
+/* Places 1–3 in a designer ranking, and the selected designer's own row. */
+.dash-medal { display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; margin: -2px 0; border-radius: 50%; font-size: 10px; font-weight: 700; color: #1a1408; font-variant-numeric: tabular-nums; }
+.dash-medal.gold { background: linear-gradient(145deg, #ffe17a, #d4a72c); box-shadow: 0 0 0 1px #f3c94a55; }
+.dash-medal.silver { background: linear-gradient(145deg, #eef1f4, #a9b1ba); box-shadow: 0 0 0 1px #c9d0d855; }
+.dash-medal.bronze { background: linear-gradient(145deg, #f0b98a, #b8733f); box-shadow: 0 0 0 1px #d9925a55; }
+table.dash-table tr.dash-you td { background: var(--accent-bg); }
+table.dash-table tr.dash-you td:first-child { box-shadow: inset 2px 0 0 var(--accent); }
+.dash-you-tag { display: inline-block; margin-left: 6px; padding: 1px 6px; border-radius: 999px; background: var(--accent); color: #0d1512; font-size: 10px; font-weight: 700; vertical-align: 1px; }
 .dash-bar-cell { width: 45%; min-width: 200px; }
 .dash-bar-track { background: var(--bg-surface-2); border-radius: 999px; height: 14px; overflow: hidden; position: relative; }
 .dash-bar-fill { background: linear-gradient(90deg, var(--accent), var(--accent-strong)); height: 100%; border-radius: 999px; }
@@ -219,6 +227,7 @@ table.dash-table tr.total-row td { border-top: 1px solid var(--border-strong); b
 .autofill-approval-box > #autofill-figma-row,
 .autofill-approval-box > #autofill-links-row,
 .autofill-approval-box > #autofill-hours-row,
+.autofill-approval-box > #autofill-restamp-row,
 .autofill-approval-box > .modal-actions { flex-shrink: 0; }
 #autofill-approval-list { flex: 1 1 auto; min-height: 120px; overflow-y: auto; display: flex; flex-direction: column; gap: var(--space-3); margin: var(--space-4) 0 var(--space-5); }
 .autofill-approval-row { display: flex; align-items: flex-start; gap: var(--space-4); padding: var(--space-2); border-radius: var(--radius-sm); }
@@ -441,6 +450,15 @@ table.dash-table tr.total-row td { border-top: 1px solid var(--border-strong); b
 #autofill-hours-row { display: flex; align-items: center; gap: var(--space-3); margin-bottom: var(--space-4); }
 #autofill-hours-row label { color: var(--text-secondary); font-size: 12px; flex-shrink: 0; }
 #autofill-hours-note { color: var(--text-muted); font-size: 11px; }
+#autofill-figma-row #autofill-figma-replace-label { display: flex; align-items: center; gap: var(--space-1); white-space: nowrap; }
+#autofill-figma-row #autofill-figma-replace-label.hidden { display: none; }
+#autofill-figma-row #autofill-figma-replace-label input { flex: none; padding: 0; }
+#autofill-restamp-row { display: flex; align-items: center; gap: var(--space-3); margin-bottom: var(--space-2); font-size: 12px; color: var(--text-secondary); }
+#autofill-restamp-row:has(label.hidden) { display: none; }
+#autofill-restamp-row label { display: flex; align-items: center; gap: var(--space-1); flex-shrink: 0; }
+#autofill-restamp-note { color: var(--text-muted); font-size: 11px; }
+.autofill-line-replace .autofill-approval-line-text { color: #e0a43a; }
+.autofill-line-kept { color: var(--text-muted); }
 #autofill-hours-row select, .autofill-hours-select { background: var(--bg-app); border: 1px solid var(--border-strong); color: var(--text-primary); padding: var(--space-1) var(--space-2); border-radius: var(--radius-sm); font-size: 12px; }
 .autofill-hours-line { cursor: default; }
 /* Custom sizes can be forgotten: an × appears on hover. */
@@ -581,6 +599,7 @@ tr.pack-header.collapsed .pack-toggle .icon-svg { transform: rotate(-90deg); }
 .pack-label { vertical-align: middle; }
 .pack-label strong { color: var(--text-primary); margin-right: var(--space-3); font-weight: 600; }
 .pack-meta { color: var(--text-muted); }
+.pack-manual-tag { display: inline-block; margin-left: var(--space-3); padding: 0 6px; border: 1px dashed var(--accent); border-radius: 999px; color: var(--accent); font-size: 10px; line-height: 16px; flex-shrink: 0; }
 .pack-ready { margin-left: var(--space-4); font-size: 11px; padding: 1px var(--space-3); border-radius: 999px; background: rgba(255, 170, 0, 0.12); color: #fa0; vertical-align: middle; }
 .pack-ready.ok { background: var(--accent-bg); color: var(--accent); }
 .pack-select-hint { float: right; font-size: 11px; color: var(--text-muted); opacity: 0; transition: opacity 0.15s; }
@@ -702,6 +721,12 @@ main:has(> #board) #board { padding: 0; }
 table.dash-table th.num, table.dash-table td.num { text-align: right; font-variant-numeric: tabular-nums; }
 table.dash-table td.muted { color: var(--text-muted); }
 table.dash-table td.warn { color: #e0a43a; }
+/* Day × project table (Detailed dashboard). */
+.dash-matrix-wrap { overflow-x: auto; }
+table.dash-matrix td { padding: var(--space-1) var(--space-3); }
+table.dash-matrix td.dash-name { white-space: nowrap; font-weight: 600; }
+table.dash-matrix tr.weekend td.dash-name { color: var(--text-muted); }
+table.dash-matrix td.dash-matrix-total { font-weight: 600; border-left: 1px solid var(--border); }
 table.dash-table td small { color: var(--text-muted); font-size: 10px; }
 .dash-spark { width: 80px; height: 20px; display: block; margin-left: auto; }
 .dash-spark polyline { fill: none; stroke: var(--accent); stroke-width: 1.5; stroke-linejoin: round; stroke-linecap: round; }
@@ -769,3 +794,13 @@ table.dash-table td small { color: var(--text-muted); font-size: 10px; }
 #claude-code-copy-btn { margin-left: auto; background: transparent; border-color: transparent; color: var(--text-secondary); }
 #claude-code-copy-btn:hover { background: var(--bg-surface-2); color: var(--text-primary); }
 #resize-concurrency-select { margin-bottom: var(--space-4); }
+
+/* Hand-in check: tasks going to To accept without Hours. */
+.hours-check-box { width: min(640px, 92vw); max-height: 80vh; display: flex; flex-direction: column; }
+#hours-check-intro { color: var(--text-secondary); font-size: 12px; }
+#hours-check-all-row { display: flex; align-items: center; gap: var(--space-3); margin: var(--space-2) 0; font-size: 12px; color: var(--text-secondary); }
+#hours-check-list { flex: 1 1 auto; overflow-y: auto; display: flex; flex-direction: column; gap: var(--space-2); margin: var(--space-3) 0 var(--space-4); }
+.hours-check-row { display: flex; align-items: center; gap: var(--space-3); }
+.hours-check-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: monospace; font-size: 11px; color: var(--text-primary); }
+#hours-check-modal select { background: var(--bg-app); border: 1px solid var(--border-strong); color: var(--text-primary); padding: var(--space-1) var(--space-2); border-radius: var(--radius-sm); font-size: 12px; }
+#hours-check-save-btn:disabled { opacity: 0.5; cursor: default; }

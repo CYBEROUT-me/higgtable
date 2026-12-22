@@ -48,9 +48,58 @@ function pickByRatioPreference(base, found, order, exts) {
   return null;
 }
 
+// ── Running Autofill again on a task that is already filled ────────────────
+// The owner's rules (22 Dec 2026): what a task already has is kept unless the
+// user ticks the change, the list shows "now → new", and Date Done keeps the
+// first date it got.
+
+const hasFieldValue = v => (Array.isArray(v) ? v.length > 0 : v != null && String(v).trim() !== '');
+
+// Date Done to write for a task this run writes to, or null to leave it:
+// stamped only when the task has none, unless `restamp` (the dialog's
+// "set Date Done to today on every task" box) is ticked.
+function dateDoneToWrite(existing, today, { restamp = false } = {}) {
+  return !hasFieldValue(existing) || restamp ? today : null;
+}
+
+// A found Timing against the task's own: 'new' (none yet: ticked), 'same'
+// (nothing to write) or 'replace' (different: shown as now → new, unticked).
+function timingChange(existing, choice) {
+  if (!hasFieldValue(existing)) return { kind: 'new', include: true };
+  if (String(existing) === String(choice)) return { kind: 'same', include: false };
+  return { kind: 'replace', include: false };
+}
+
+// A found preview starts ticked only when the task has no Preview yet.
+function previewStartsTicked(existing) {
+  return !hasFieldValue(existing);
+}
+
+// Airtable's upload ADDS an attachment. To replace the old preview, the field
+// is then written with only the attachments the upload added. null when
+// nothing new can be told apart (then the field is left as the upload made it).
+function attachmentsAfterReplace(before, after) {
+  const old = new Set((before || []).map(a => a && a.id));
+  const fresh = (after || []).filter(a => a && a.id && !old.has(a.id));
+  return fresh.length ? fresh.map(a => ({ id: a.id })) : null;
+}
+
+// "Set for all" Hours: the value for a task, or null when it keeps its own.
+function hoursForAll(existing, value) {
+  return hasFieldValue(existing) ? null : value;
+}
+
+// Hand-in check: the tasks about to go to To accept that have no Hours
+// (already in To accept = not moving, so not asked about).
+function tasksMissingHours(records) {
+  return (records || []).filter(r => r && (r.fields || {})['Status'] !== 'To accept' && !hasFieldValue((r.fields || {})['Hours']));
+}
+
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     RATIOS, PREVIEW_RATIO_ORDER, VIDEO_RATIO_ORDER, PREVIEW_EXTS, VIDEO_EXTS,
     buildWantedFilenames, pickByRatioPreference,
+    hasFieldValue, dateDoneToWrite, timingChange, previewStartsTicked, attachmentsAfterReplace, hoursForAll,
+    tasksMissingHours,
   };
 }
